@@ -29,9 +29,13 @@ class BundleTest(unittest.TestCase):
         self.exercise([("dir/file.txt",stat.S_IFREG)])
         self.exercise([("dir/file.txt",stat.S_IFREG)],False,True)
 
+    def test_normalized_unicode_product_path(self):
+        self.exercise([("docs/验收记录.md", stat.S_IFREG)])
+
     def test_unsafe_paths_and_types(self):
         for name,mode in [("../outside",stat.S_IFREG),("C:/outside",stat.S_IFREG),
-                          ("x/NUL.txt",stat.S_IFREG),("tree/.git/config",stat.S_IFREG),
+                          ("x/NUL.txt",stat.S_IFREG),("x/COM¹.txt",stat.S_IFREG),
+                          ("Win:stream",stat.S_IFREG),("dir/cafe\u0301",stat.S_IFREG),("tree/.git/config",stat.S_IFREG),
                           ("link",stat.S_IFLNK),("fifo",stat.S_IFIFO)]:
             with self.subTest(name=name):
                 self.exercise([(name,mode)],False)

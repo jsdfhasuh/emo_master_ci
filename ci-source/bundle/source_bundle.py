@@ -5,14 +5,23 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import unicodedata
 import zipfile
 
-MAX_ARCHIVE = 256 * 1024**2
-MAX_TOTAL = 512 * 1024**2
+# The reviewed product tree is roughly 582 MiB before checkout conversion.
+MAX_ARCHIVE = 640 * 1024**2
+MAX_TOTAL = 640 * 1024**2
 MAX_FILE = 64 * 1024**2
 MAX_ENTRIES = 30_000
-SEGMENT = re.compile(r"[a-zA-Z0-9_. -]{1,120}")
-DEVICE = re.compile(r"(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])", re.I)
+DEVICE = re.compile(r"(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])", re.I)
+
+
+def safe_segment(segment):
+    return (0 < len(segment) <= 120 and unicodedata.normalize("NFC", segment) == segment
+            and segment not in (".", "..") and not segment.endswith((".", " "))
+            and not segment.startswith(" ") and segment.casefold() != ".git"
+            and not DEVICE.fullmatch(segment.partition(".")[0].rstrip(" "))
+            and all(c in "_. -" or unicodedata.category(c)[0] in "LMN" for c in segment))
 
 
 def extract_verified(archive, digest, parent):
@@ -43,10 +52,7 @@ def extract_verified(archive, digest, parent):
                 name = e.orig_filename
                 directory = name.endswith("/")
                 segs = (name[:-1] if directory else name).split("/")
-                if len(name) > 240 or any(not SEGMENT.fullmatch(s) or s in (".","..") or
-                            s.endswith((".", " ")) or
-                            s.startswith(" ") or DEVICE.fullmatch(s.partition(".")[0]) or
-                            s.casefold() == ".git" for s in segs):
+                if len(name) > 240 or any(not safe_segment(s) for s in segs):
                     raise ValueError("unsafe archive path")
                 mode = stat.S_IFMT(e.external_attr >> 16)
                 if mode not in (0, stat.S_IFDIR if directory else stat.S_IFREG) or e.flag_bits & 1:
