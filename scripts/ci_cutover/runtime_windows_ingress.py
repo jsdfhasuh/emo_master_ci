@@ -1,6 +1,7 @@
 """Runtime candidate admission: require a unique approved manual input tuple."""
 import json
 import os
+from public_product_api import MetadataReadError, fetch
 from windows_ingress import check, ident, require, sha
 import re
 from urllib.parse import quote
@@ -36,7 +37,6 @@ def verify(policy, msg, read):
     return execution
 
 def main():
-    from windows_ingress import fetch
     try:
         raw=os.environ['WORKER_REQUEST'].encode('ascii')
         require(len(raw)<=4096)
@@ -52,6 +52,8 @@ def main():
         execution=verify(policy,json.loads(raw,object_pairs_hook=unique),fetch)
         with open(os.environ['GITHUB_OUTPUT'],'a',encoding='ascii') as f:
             f.write(f'execution_sha={execution}\n')
+    except MetadataReadError as exc:
+        raise SystemExit(f"public_metadata_refused={exc}") from None
     except Exception:
         raise SystemExit('runtime_windows_ingress=refused') from None
 

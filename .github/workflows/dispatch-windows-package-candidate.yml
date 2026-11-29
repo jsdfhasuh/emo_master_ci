@@ -14,6 +14,9 @@ permissions:
   contents: read
 jobs:
   admit:
+    permissions:
+      contents: read
+      actions: read
     if: >-
       github.repository_id == '1468905732' &&
       vars.EMO_CI_WINDOWS_DARK_PILOT == 'true' &&
@@ -36,6 +39,7 @@ jobs:
         id: verify
         env:
           WORKER_ROUTE: windows-package
+          PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
         run: python3 controller/scripts/ci_cutover/windows_ingress.py
   windows:

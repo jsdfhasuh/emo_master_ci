@@ -14,6 +14,9 @@ permissions:
   contents: read
 jobs:
   admit:
+    permissions:
+      contents: read
+      actions: read
     if: >-
       github.repository_id == '1468905732' &&
       startsWith(github.ref, 'refs/tags/ci-worker-') &&
@@ -34,6 +37,7 @@ jobs:
         env:
           WORKER_ROUTE: sqlite-append
           WORKER_CONTROLLER_SHA: ${{ github.workflow_sha }}
+          PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
         run: python3 scripts/ci_cutover/verify_web_display_ingress.py
   control:

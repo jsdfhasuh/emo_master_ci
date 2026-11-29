@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 3
     permissions:
       contents: read
+      actions: read
     outputs:
       execution_sha: ${{ steps.bind.outputs.execution_sha }}
     steps:
@@ -39,6 +40,7 @@ jobs:
         id: bind
         shell: bash
         env:
+          PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
         run: python3 -I controller/scripts/ci_cutover/worker_ingress.py
   source:

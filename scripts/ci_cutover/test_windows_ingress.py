@@ -1,5 +1,5 @@
 import unittest
-from windows_ingress import check,REPO_ID
+from windows_ingress import check,REPO_ID,EMITTER_HELPERS
 
 H,E="1"*40,"3"*40
 D="sha256:"+"2"*64
@@ -7,7 +7,8 @@ P=".github/workflows/product-ci-request.yml"
 class Worker(unittest.TestCase):
     def setUp(self):
         self.policy=dict(route="windows-package",origin_workflow_id=7,origin_path=P,trusted_push_branches=["main"],
-                         trusted_manual_branches=["main"],trusted_pr_heads=[],trusted_pr_bases=["main"],approved_emitter_blob=E)
+                         trusted_manual_branches=["main"],trusted_pr_heads=[],trusted_pr_bases=["main"],approved_emitter_blob=E,
+                         helper_blobs={p:E for p in EMITTER_HELPERS})
         self.msg=dict(schema=1,source_run=1,source_attempt=2,artifact_id=4,artifact_digest=D,head=H,base=None,execution=H,pr=None,route="windows-package")
         repo={"id":REPO_ID}
         self.http={
@@ -18,6 +19,7 @@ class Worker(unittest.TestCase):
                     workflow_run=dict(id=1,head_sha=H,repository_id=REPO_ID,head_repository_id=REPO_ID)),
           "/git/ref/heads/main":{"object":{"sha":H}},
           f"/contents/{P}?ref={H}":{"type":"file","sha":E}}
+        self.http.update({f"/contents/{p}?ref={H}":{"type":"file","sha":E} for p in EMITTER_HELPERS})
     def c(self):
         return check(self.policy,self.msg,self.http.__getitem__)
     def test_exact(self):
@@ -27,6 +29,10 @@ class Worker(unittest.TestCase):
         with self.assertRaises(ValueError):self.c()
     def test_pin_rejected(self):
         self.policy["approved_emitter_blob"]="4"*40
+        with self.assertRaises(ValueError):self.c()
+    def test_modified_emitter_helper_refused(self):
+        p=next(iter(EMITTER_HELPERS))
+        self.http[f"/contents/{p}?ref={H}"]["sha"]="4"*40
         with self.assertRaises(ValueError):self.c()
     def test_private_closed_without_relay(self):
         self.http[""]["private"]=True
@@ -55,6 +61,7 @@ class Worker(unittest.TestCase):
                            "/git/ref/pull/12/merge":{"object":{"sha":M}},
                            f"/git/commits/{M}":{"sha":M,"parents":[{"sha":B},{"sha":H}]},
                            f"/contents/{P}?ref={M}":{"type":"file","sha":E}})
+        self.http.update({f"/contents/{p}?ref={M}":{"type":"file","sha":E} for p in EMITTER_HELPERS})
         return M
     def test_pr_exact_merge(self):
         self.assertEqual((self.as_pr(),""),self.c())

@@ -1,28 +1,12 @@
-"""Credential-free Source worker identity check while the product is Public."""
+"""Verify the Source worker identity while the product is public."""
 import json
 import re
 from urllib.parse import quote
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from public_product_api import MetadataReadError, fetch
 
 REPO_ID=1343796337
-BASE="https://api.github.com/repos/jsdfhasuh/emo_master"
-MAX=1_048_576
 DIAGNOSTICS={"a18","capture","credit","sqlite-append","sqlite-failure","stop"}
 ROUTES=DIAGNOSTICS|{"web","display"}
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs):
-        return None
-
-
-def fetch(path):
-    req=Request(BASE+path,headers={"Accept":"application/vnd.github+json",
-                    "X-GitHub-Api-Version":"2022-11-28","User-Agent":"emo-ci-public-source-ingress"})
-    with build_opener(NoRedirect()).open(req,timeout=15) as response:
-        data=response.read(MAX+1)
-    require(len(data)<=MAX)
-    return json.loads(data)
 
 
 def require(ok):
@@ -131,6 +115,8 @@ def main():
         execution,event=check(policy,message,route=route)
         with open(os.environ["GITHUB_OUTPUT"],"a",encoding="ascii") as out:
             out.write(f"execution_sha={execution}\nsource_event={event}\n")
+    except MetadataReadError as exc:
+        raise SystemExit(f"public_metadata_refused={exc}") from None
     except Exception:
         raise SystemExit("ci_event_ingress=refused") from None
 

@@ -1,26 +1,12 @@
-"""Credential-free Source worker identity check while the product is Public."""
+"""Verify the Source worker identity while the product is public."""
 import json
 import re
 from urllib.parse import quote
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from public_product_api import MetadataReadError, fetch
 
 REPO_ID=1343796337
-BASE="https://api.github.com/repos/jsdfhasuh/emo_master"
-MAX=1_048_576
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs):
-        return None
-
-
-def fetch(path):
-    req=Request(BASE+path,headers={"Accept":"application/vnd.github+json",
-                    "X-GitHub-Api-Version":"2022-11-28","User-Agent":"emo-ci-public-source-ingress"})
-    with build_opener(NoRedirect()).open(req,timeout=15) as response:
-        data=response.read(MAX+1)
-    require(len(data)<=MAX)
-    return json.loads(data)
+EMITTER_HELPERS = frozenset({".github/workflows/emit-ci-cutover-request.yml",
+                             "scripts/ci_cutover/request_emitter.py"})
 
 
 def require(ok):
@@ -101,6 +87,11 @@ def check(operator, message, read=fetch):
     emitter_revision=head if operator["route"]=="runtime-windows" else execution
     blob=read(f"/contents/{path}?ref={emitter_revision}")
     require(blob.get("sha")==sha(operator["approved_emitter_blob"]) and blob.get("type")=="file")
+    helpers=operator["helper_blobs"]
+    require(type(helpers) is dict and helpers.keys()==EMITTER_HELPERS)
+    for helper,expected in sorted(helpers.items()):
+        actual=read(f"/contents/{helper}?ref={emitter_revision}")
+        require(actual.get("type")=="file" and actual.get("sha")==sha(expected))
     return execution, release_tag
 
 
@@ -123,6 +114,8 @@ def main():
         execution, release_tag=check(policy,json.loads(raw,object_pairs_hook=decode_unique))
         with open(os.environ["GITHUB_OUTPUT"],"a",encoding="ascii") as out:
             out.write(f"execution_sha={execution}\nrelease_tag={release_tag}\n")
+    except MetadataReadError as exc:
+        raise SystemExit(f"public_metadata_refused={exc}") from None
     except Exception:
         raise SystemExit("source_public_ingress=refused") from None
 
