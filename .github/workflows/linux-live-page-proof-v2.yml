@@ -17,7 +17,7 @@ jobs:
       run:
         working-directory: product
     env:
-      SOURCE_SHA: b835bcb4e9779250fd9d758e23718f3328d05da9
+      SOURCE_SHA: d72b313ac803bfd3824e5fdc83128ffbe73a08b6
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: '1'
       PYTHONUNBUFFERED: '1'
@@ -59,7 +59,7 @@ jobs:
                   age.chmod(0o500)
           except Exception:
               raise SystemExit("live_page_proof=tool_install_failed") from None
-      - name: Observe complete original live page module
+      - name: Observe the two failed Linux Designer cases
         id: workload
         shell: python
         run: |
@@ -84,7 +84,10 @@ jobs:
                           pass
                       child.wait(timeout=15)
                       return 124
-          targets={"live-page":["tests/ui/page_designer/test_dispatch_live_page.py"]}
+          targets={"live-page":[
+              "tests/ui/page_designer/test_dispatch_live_page.py::testNormalRunEnablesSharedPageCapture[ALL]",
+              "tests/ui/page_designer/test_dispatch_live_page.py::testLeftUpdatesWhileDetectionIsBlocked[consumer]",
+          ]}
           plugin=Path(os.environ["GITHUB_WORKSPACE"])/"controller"/"scripts"
           try:
               records["dependencies"]=execute("dependencies",["-m","pip","install","-r","requirements-dev.txt"],600)
@@ -116,7 +119,8 @@ jobs:
           names=("live-page",)
           allowed={"stage-report.json":(root/"live-page-status.json",2048,False),
                    "dependencies.log":(root/"live-page-dependencies.log",512*1024,True),
-                   "private-ui-trace.json":(root/"private-ui-trace.json",8192,False)}
+                   "private-ui-trace.json":(root/"private-ui-trace.json",8192,False),
+                   "private-ui-start-trace.json":(root/"private-ui-start-trace.json",8192,False)}
           for name in names:
               allowed.update({f"{name}.xml":(root/f"canvas-{name}.xml",mib,False),
                               f"{name}.jsonl":(root/f"canvas-{name}.jsonl",2*mib,False),

@@ -8,6 +8,46 @@ import pytest
 
 TARGET = "tests/ui/page_designer/test_dispatch_live_page.py::testLeftUpdatesWhileDetectionIsBlocked[consumer]"
 
+START_TARGET = "tests/ui/page_designer/test_dispatch_live_page.py::testNormalRunEnablesSharedPageCapture[ALL]"
+
+
+def write_atomically(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
+def wrap_start(start, destination):
+    @functools.wraps(start)
+    def wrapped(runtime, request, context):
+        coordinator = runtime.projectConfiguration
+        snapshot = None
+        try:
+            # _startJob is called under the existing Runtime project lock.
+            # Observe without acquiring another lock or introducing a wait.
+            active = coordinator.active
+            receipt = coordinator.requests.get("publish", {}).get("status", {})
+            snapshot = {
+                "nodeid": START_TARGET,
+                "active": bool(active),
+                "active_is_publish": active == "publish",
+                "closed": bool(coordinator.closed),
+                "recovery_error": bool(runtime.onlineRecoveryError),
+                "publication_error": bool(coordinator.publicationError),
+                "receipt_state": identifier(receipt.get("state")),
+            }
+        except Exception:
+            pass
+        reply = start(runtime, request, context)
+        if not reply.ok and reply.message.startswith("E_CONFIG_NOT_READY:"):
+            try:
+                write_atomically(destination, snapshot or {"nodeid": START_TARGET, "snapshot": "unavailable"})
+            except Exception:
+                pass
+        return reply
+    return wrapped
+
 
 def identifier(value):
     value = getattr(value, "value", value)
@@ -32,8 +72,15 @@ def capture(locals_, path):
     scope = view.displayed.get("consumption")
     owner = locals_["runtime"]._presentationOwner
     stored = owner.store.snapshot(slot.jobId)["results"]
+    try:
+        consumer = locals_["runtime"].jobRepository.get(slot.jobId)
+        terminal = bool(consumer and consumer.isTerminal)
+    except Exception:
+        terminal = None
     data = {
         "nodeid": TARGET,
+        "consumer_terminal": terminal,
+        "coordinator_closed": bool(locals_["runtime"].projectConfiguration.closed),
         "slot": {"queued": len(slot.queue), "processing": int(bool(slot.active)),
                  "completed": int(slot.completedTotal), "skipped": int(slot.skippedTotal),
                  "failed": int(slot.failedTotal)},
@@ -73,6 +120,17 @@ def wrap(wait, destination):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     dest = os.environ.get("EMO_PRIVATE_LIVE_PAGE_TRACE")
+    if dest and item.nodeid == START_TARGET:
+        service = item.module.RuntimeService
+        original = service._startJob
+        patched = wrap_start(original, Path(dest).with_name("private-ui-start-trace.json"))
+        service._startJob = patched
+        try:
+            yield
+        finally:
+            if service._startJob is patched:
+                service._startJob = original
+        return
     if not dest or item.nodeid != TARGET:
         yield
         return
