@@ -30,7 +30,10 @@ def github(method, url, token, body=None, *, redirect=False):
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
             if redirect:
                 raise ValueError("private Artifact did not redirect")
-            return json.loads(response.read(1024**2))
+            raw = response.read(1024**2 + 1)
+            if len(raw) > 1024**2:
+                raise ValueError("Broker API response exceeded bound")
+            return json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
         if redirect and exc.code == 302 and exc.headers.get("Location"):
             return exc.headers["Location"]

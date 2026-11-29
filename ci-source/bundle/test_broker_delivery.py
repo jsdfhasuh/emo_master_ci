@@ -1,10 +1,17 @@
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 
-from broker_delivery import PUBLIC, deliver
+from broker_delivery import PUBLIC, deliver, github
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_github_accepts_204_without_json(self):
+        with patch("broker_delivery.urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value = BytesIO()
+            self.assertIsNone(github("POST", PUBLIC+"/actions/workflows/1/dispatches",
+                                     "fixture-token", {"ref": "pinned"}))
+
     def test_uncertain_patch_only_read_back(self):
         request = "a" * 64
         identity = dict(id=3, user={"id": 49879362}, issue_url=PUBLIC+"/issues/4")
