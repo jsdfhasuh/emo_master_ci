@@ -3,10 +3,13 @@ run-name: source-fixture ${{ inputs.platform }} ${{ inputs.mode }} ${{ inputs.no
 on:
   workflow_dispatch:
     inputs:
-      mode: {type: choice, required: true, options: [receive, relay]}
+      mode: {type: choice, required: true, options: [receive, relay, bundle-proof]}
       platform: {type: choice, required: true, options: [linux, windows]}
       nonce: {type: string, required: true}
       sealed: {type: string, required: false}
+      proof_comment: {type: string, required: false}
+      proof_broker_run: {type: string, required: false}
+      proof_broker_attempt: {type: string, required: false}
 permissions: {}
 concurrency:
   group: source-fixture-${{ inputs.platform }}-${{ inputs.mode }}-${{ inputs.nonce }}
@@ -14,7 +17,7 @@ concurrency:
 jobs:
   fixture:
     if: >-
-      github.repository_id == '1468905732' && github.actor_id == '49879362' &&
+      inputs.mode != 'bundle-proof' && github.repository_id == '1468905732' && github.actor_id == '49879362' &&
       github.run_attempt == '1' && github.ref_type == 'tag' &&
       github.ref_name == vars.SOURCE_FIXTURE_TAG && github.sha == vars.SOURCE_FIXTURE_WORKER_SHA
     permissions: {contents: read, actions: read}
@@ -73,3 +76,49 @@ jobs:
           retention-days: 1
       - if: always()
         run: python ci-source/receive_fixture.py cleanup
+
+  bundle-proof:
+    if: >-
+      inputs.mode == 'bundle-proof' && vars.SOURCE_BUNDLE_PROOF_ENABLED == 'true' &&
+      github.repository_id == '1468905732' && github.actor_id == '49879362' &&
+      github.run_attempt == '1' && github.ref_type == 'tag' &&
+      github.ref_name == vars.SOURCE_BUNDLE_PROOF_TAG &&
+      github.sha == vars.SOURCE_BUNDLE_PROOF_WORKER_SHA
+    permissions: {contents: read, issues: read}
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 25
+    env:
+      PROOF_SOURCE_SHA: ${{ vars.SOURCE_BUNDLE_PROOF_PRODUCT_SHA }}
+      PROOF_ISSUE: ${{ vars.SOURCE_BUNDLE_PROOF_MAILBOX_ISSUE }}
+      APPROVED_ARTIFACT_HOSTS: ${{ vars.SOURCE_BUNDLE_PROOF_ARTIFACT_HOSTS }}
+      PROOF_NONCE: ${{ inputs.nonce }}
+      PROOF_COMMENT: ${{ inputs.proof_comment }}
+      PROOF_BROKER_RUN: ${{ inputs.proof_broker_run }}
+      PROOF_BROKER_ATTEMPT: ${{ inputs.proof_broker_attempt }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci-source
+      - run: python ci-source/bundle/hosted_proof.py key
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bundle-recipient-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/source-bundle-proof/recipient.pem
+          if-no-files-found: error
+          retention-days: 1
+      - run: python ci-source/bundle/hosted_proof.py receive
+        env:
+          MAILBOX_READ_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bundle-proof-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/source-bundle-proof/proof.json
+          if-no-files-found: error
+          retention-days: 1
+      - if: always()
+        run: python -c 'import os, pathlib, shutil; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"source-bundle-proof"; shutil.rmtree(p) if p.exists() else None'
