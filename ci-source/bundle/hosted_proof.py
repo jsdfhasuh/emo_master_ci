@@ -17,6 +17,24 @@ def positive(name):
     return int(value)
 
 
+PROBE = """
+import runpy
+import sys
+if sys.version_info[:2] != (3, 10):
+    raise SystemExit(1)
+needs = runpy.run_path(sys.argv[1])["needsFullChecks"]
+checks = (
+    (["README.md"], True, False),
+    (["web_panel/package.json"], True, False),
+    (["web_panel/package.json"], False, True),
+    (["docs/development/panel-contract-v1.md"], True, True),
+)
+if any(needs(paths, webCovered=covered) is not expected
+       for paths, covered, expected in checks):
+    raise SystemExit(1)
+"""
+
+
 def run():
     root = Path(os.environ["RUNNER_TEMP"]) / "source-bundle-proof"
     if sys.argv[1:] == ["key"]:
@@ -41,6 +59,8 @@ def run():
                     worker_repository=1468905732, worker_run=positive("GITHUB_RUN_ID"),
                     worker_attempt=positive("GITHUB_RUN_ATTEMPT"),
                     source_sha=os.environ["PROOF_SOURCE_SHA"], worker_sha=os.environ["GITHUB_SHA"])
+    if expected["source_sha"] != "d72b313ac803bfd3824e5fdc83128ffbe73a08b6":
+        raise ValueError("product probe source is not the reviewed public commit")
     deadline = time.monotonic() + 600
     read_token = os.environ.pop("MAILBOX_READ_TOKEN", None)
     while time.monotonic() < deadline:
@@ -51,10 +71,20 @@ def run():
         except MailboxUnavailable:
             time.sleep(5)
             continue
+        del read_token
+        (root/"recipient.key").unlink()
+        checkout = (root/"checkout").resolve()
+        child_env = {k: v for k, v in os.environ.items()
+                     if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}}
+        subprocess.run([sys.executable, "-I", "-B", "-c", PROBE,
+                        str(checkout/"scripts"/"ci_scope.py")],
+                       cwd=checkout, env=child_env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=20)
         # Evidence is intentionally limited to trusted metadata; never publish source.
         report = {"verified_source_sha": expected["source_sha"], "worker_sha": expected["worker_sha"],
                   "run": expected["worker_run"], "attempt": expected["worker_attempt"],
-                  "platform": os.environ["RUNNER_OS"], "request": request}
+                  "platform": os.environ["RUNNER_OS"], "request": request, "execution": "ci-scope-v1"}
         (root / "proof.json").write_text(json.dumps(report), encoding="utf-8")
         return
     raise ValueError("source mailbox was not ready before timeout")
