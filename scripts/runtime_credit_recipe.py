@@ -59,6 +59,7 @@ def main():
             raise ValueError("activation_identity")
     else:
         raise ValueError("invalid_invocation")
+    bound_source = len(sys.argv) == 3
     public_head = subprocess.check_output(["git","-C",str(controller),"rev-parse","HEAD"],text=True).strip()
     if public_head != os.environ["GITHUB_WORKFLOW_SHA_FIXED"]:
         raise ValueError("controller_identity")
@@ -78,9 +79,12 @@ def main():
         if i < 3 and any(row.get("rc")!=0 for row in receipt["stages"]):
             receipt["stages"].append({"state":"skipped"});save();continue
         if i==2:
+            if bound_source:
+                env["EMO_CREDIT_RETAIN_BYTES"] = str(scratch / "credit-bytes")
             env["EMO_CREDIT_HUB_TICK_TRACE"]="1"
             env["EMO_CREDIT_ASSET_FILE_SUBPHASES"]="1"
         if i==3:
+            env.pop("EMO_CREDIT_RETAIN_BYTES", None)
             env.pop("EMO_CREDIT_HUB_TICK_TRACE",None)
             env.pop("EMO_CREDIT_ASSET_FILE_SUBPHASES",None)
             script=route_report_into_ciphertext(script)
