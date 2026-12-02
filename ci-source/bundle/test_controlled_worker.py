@@ -65,6 +65,26 @@ class Binding(unittest.TestCase):
             worker.main("cleanup-product",{"GITHUB_WORKSPACE":tmp})
             self.assertEqual(list(Path(tmp).iterdir()),[])
 
+    def test_cms_selects_each_recipient_by_its_certificate(self):
+        from source_receive import _decrypt
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            keys=[]
+            for i in range(4):
+                cert,key=root/f"cert{i}",root/f"key{i}"
+                subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN=controlled-source","-keyout",str(key),"-out",str(cert)],
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+                keys.append((cert,key))
+            source=root/"source"; source.write_bytes(b"synthetic multi-recipient fixture")
+            sealed=root/"sealed"
+            subprocess.run(["openssl","cms","-encrypt","-binary","-aes-256-cbc","-outform","DER",
+                "-in",str(source),"-out",str(sealed),*(str(cert) for cert,_ in keys)],check=True)
+            for i,(cert,key) in enumerate(keys):
+                out=root/f"plain{i}"
+                _decrypt(key,sealed,out,cert)
+                self.assertEqual(source.read_bytes(),out.read_bytes())
+
     def test_no_raw_key_after_receive(self):
         e,_=self.sample()
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +99,7 @@ class Binding(unittest.TestCase):
             self.assertEqual(args["expected"]["worker_run"],311)
             self.assertEqual(args["expected"]["source_sha"],"2"*40)
             self.assertTrue(args["broker_redirect"])
+            self.assertEqual(args["recipient_certificate"].name,"recipient.pem")
             self.assertFalse(args["private_key"].exists())
             worker.main("cleanup",e)
             self.assertFalse((Path(tmp)/"controlled-source-recipient").exists())

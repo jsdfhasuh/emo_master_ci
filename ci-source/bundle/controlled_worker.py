@@ -167,7 +167,7 @@ def main(cmd, e):
                 issue=number(int(e["SOURCE_MAILBOX_ISSUE"])),author=number(int(e["BROKER_ACTOR_ID"])),
                 request=slot["commitment"], private_key=key, expected=expected, allowed_hosts=None,
                 destination=Path(e["GITHUB_WORKSPACE"]).resolve()/"product", read_token=e["MAILBOX_TOKEN"],
-                broker_redirect=True)
+                broker_redirect=True, recipient_certificate=root/"recipient.pem")
             break
         except MailboxUnavailable:
             if time.monotonic() >= until: raise

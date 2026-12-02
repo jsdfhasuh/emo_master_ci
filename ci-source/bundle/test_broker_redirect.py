@@ -51,7 +51,8 @@ class DynamicRedirectTests(unittest.TestCase):
         for changes, succeeds in (({}, True),
                                    ({"capability": PAYLOAD | {"url": "https://other.test/obj?sig=x"}}, False),
                                    ({"key": (b"y"*32).hex()}, False)):
-            def decrypt(_key, src, dst):
+            def decrypt(_key, src, dst, certificate=None):
+                self.assertIsNone(certificate)
                 dst.write_text(json.dumps(encoded | changes))
             with TemporaryDirectory() as tmp, patch.object(receiver, "read_comment", return_value=b"cms"), \
                     patch.object(receiver, "_decrypt", side_effect=decrypt), \

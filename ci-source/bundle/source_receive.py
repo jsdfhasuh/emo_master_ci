@@ -130,12 +130,13 @@ def receive_snapshot(payload, expected, allowed_hosts, destination, *,
                                 tree=tree, digest=bundle_sha256)
 
 
-def _decrypt(private_key, source, destination):
+def _decrypt(private_key, source, destination, recipient_certificate=None):
     import subprocess
 
+    recipient = [] if recipient_certificate is None else ["-recip", str(recipient_certificate)]
     try:
         subprocess.run(["openssl", "cms", "-decrypt", "-binary", "-inform", "DER",
-                        "-inkey", str(private_key), "-in", str(source), "-out", str(destination)],
+                        *recipient, "-inkey", str(private_key), "-in", str(source), "-out", str(destination)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True, timeout=300)
     except (OSError, subprocess.SubprocessError):
@@ -144,7 +145,7 @@ def _decrypt(private_key, source, destination):
 
 def receive_from_mailbox(*, owner, repo, comment_id, issue, author, request,
                          private_key, expected, allowed_hosts, destination,
-                         read_token=None, broker_redirect=False):
+                         read_token=None, broker_redirect=False, recipient_certificate=None):
     """Read the Broker-authenticated slot, bind the request, and restore Git."""
     sealed = read_comment(owner, repo, comment_id, issue=issue, author=author,
                           request=request, read_token=read_token, broker_redirect=broker_redirect)
@@ -154,7 +155,7 @@ def receive_from_mailbox(*, owner, repo, comment_id, issue, author, request,
         envelope = stage / "receipt.cms"
         envelope.write_bytes(sealed)
         receipt = stage / "receipt.json"
-        _decrypt(private_key, envelope, receipt)
+        _decrypt(private_key, envelope, receipt, recipient_certificate)
 
         def unique(pairs):
             result = dict(pairs)
@@ -185,8 +186,6 @@ def receive_from_mailbox(*, owner, repo, comment_id, issue, author, request,
             raise ValueError("invalid source receipt") from None
         payload = json.dumps(data["capability"], separators=(",", ":")).encode()
         return receive_snapshot(payload, expected, allowed_hosts, destination,
-                                decrypt_bundle=lambda src, dst: _decrypt(private_key, src, dst),
+                                decrypt_bundle=lambda src, dst: _decrypt(private_key, src, dst, recipient_certificate),
                                 bundle_sha256=data["bundle_sha256"], tree=data["tree"],
                                 broker_redirect=broker_redirect)
-
-
