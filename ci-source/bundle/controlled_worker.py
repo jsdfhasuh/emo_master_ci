@@ -24,6 +24,15 @@ ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
     "runtime-windows": ("dispatch-runtime-windows-candidate.yml", {"runtime-buildonly"})}
 
 
+ROUTES.update({
+    "web": ("dispatch-web-candidate.yml", {"linux-web", "windows-web", "windows-owning-runtime"}),
+    "display": ("dispatch-display-candidate.yml", {"display"}),
+    "release-source": ("dispatch-release-source-candidate.yml", {"release-source"}),
+    **{r: (f"dispatch-{r}.yml", {r}) for r in
+       ("capture", "a18", "stop", "sqlite-failure", "sqlite-append", "credit")},
+})
+
+
 def require(ok):
     if not ok:
         raise ValueError("invalid controlled source binding")
@@ -83,7 +92,16 @@ def admit(e, run):
     wire = e["WORKER_REQUEST"]
     obj = load(wire)
     fields = {"schema","source_run","source_attempt","artifact_id","artifact_digest","head","base","execution","pr","route"}
-    require(isinstance(obj, dict) and set(obj) == (fields | {"source_ref","packager_ref"} if route == "runtime-windows" else fields))
+    extras = {"runtime-windows": {"source_ref", "packager_ref"}, "web": {"source_event"},
+              "release-source": {"release_ref"}}
+    require(isinstance(obj, dict) and set(obj) == fields | extras.get(route, set()))
+    if route == "web":
+        require(obj["source_event"] in ("push", "pull_request", "workflow_dispatch")
+                and (obj["source_event"] == "pull_request") == (obj["pr"] is not None))
+    if route == "release-source":
+        require(obj["pr"] is None and type(obj["release_ref"]) is str
+                and len(obj["release_ref"]) <= 200 and re.fullmatch(
+                    r"refs/tags/v[0-9]+(?:\.[0-9]+){1,3}(?:[-.][A-Za-z0-9._-]+)?", obj["release_ref"]))
     require(type(obj["schema"]) is int and obj["schema"] == 1 and obj["route"] == route)
     for field in ("source_run","source_attempt","artifact_id"):
         number(obj[field])
@@ -126,7 +144,10 @@ def main(cmd, e):
     if cmd == "admit":
         sha = admit(e, read_run(e))
         with open(e["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
-            out.write(f"execution_sha={sha}\nrelease_tag=\n")
+            obj = load(e["WORKER_REQUEST"])
+            tag = obj.get("release_ref", "").removeprefix("refs/tags/")
+            event = obj.get("source_event", "")
+            out.write(f"execution_sha={sha}\nrelease_tag={tag}\nsource_event={event}\n")
         return
     if cmd == "cleanup-product":
         workspace = Path(e["GITHUB_WORKSPACE"]).resolve()

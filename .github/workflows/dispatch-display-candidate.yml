@@ -7,6 +7,10 @@ on:
         description: Opaque exact broker request SHA-256 (not credentials)
         required: true
         type: string
+      source_delivery:
+        description: Non-secret per-runner mailbox and certificate commitments from the private broker
+        required: false
+        type: string
       request:
         description: Bounded broker identity record, not credentials
         required: true
@@ -38,13 +42,34 @@ jobs:
       - name: Verify origin and exact live product SHA
         id: verify
         env:
+          CONTROLLED: ${{ vars.EMO_CI_CONTROLLED_SOURCE_ENABLED }}
+          SOURCE_DELIVERY: ${{ inputs.source_delivery }}
+          RECEIPT_KEY: ${{ inputs.receipt_key }}
+          BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
+          PINNED_WORKER_SHA: ${{ vars.EMO_CI_CANDIDATE_WORKER_SHA }}
+          ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          PUB_RUN_READ_TOKEN: ${{ github.token }}
+          RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: display
           WORKER_CONTROLLER_SHA: ${{ github.workflow_sha }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
-        run: python3 scripts/ci_cutover/verify_web_display_ingress.py
+        shell: bash
+        run: |
+          if [[ "$CONTROLLED" == "true" && -n "$SOURCE_DELIVERY" ]]; then
+            exec python3 -I ci-source/bundle/controlled_worker.py admit
+          elif [[ ( -z "$CONTROLLED" || "$CONTROLLED" == "false" ) && -z "$SOURCE_DELIVERY" ]]; then
+            exec python3 scripts/ci_cutover/verify_web_display_ingress.py
+          fi
+          echo "source_mode_mismatch" >&2; exit 1
   native:
     needs: admit
+    defaults:
+      run:
+        working-directory: product
+    permissions:
+      contents: read
+      issues: read
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -57,6 +82,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Receive broker-bound detached product checkout
+        if: inputs.source_delivery != ''
+        uses: ./controller/.github/actions/controlled-source
+        with:
+          delivery: ${{ inputs.source_delivery }}
+          lane: display
+          execution-sha: ${{ needs.admit.outputs.execution_sha }}
+          mailbox-issue: ${{ vars.EMO_CI_CONTROLLED_SOURCE_MAILBOX_ISSUE }}
+          actor-id: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
+          mailbox-token: ${{ github.token }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.source_delivery == ''
+        with:
+          path: product
           repository: jsdfhasuh/emo_master
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
@@ -211,3 +253,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+      - name: Remove controlled checkout
+        if: always() && inputs.source_delivery != ''
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python -I controller/ci-source/bundle/controlled_worker.py cleanup-product
