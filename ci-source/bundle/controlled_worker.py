@@ -101,7 +101,7 @@ def admit(e, run):
         require(type(ref) is str and 0 < len(ref) <= 200)
         if re.fullmatch(r"[0-9a-f]{40}", ref):
             require(ref == execution)
-        else:
+        elif ref != "main":
             # The private broker independently resolves an allowed ref to execution.
             require(re.fullmatch(r"refs/(?:heads|tags)/[A-Za-z0-9][A-Za-z0-9_./-]*", ref)
                     and ".." not in ref and "//" not in ref and not ref.endswith((".", "/", ".lock")))

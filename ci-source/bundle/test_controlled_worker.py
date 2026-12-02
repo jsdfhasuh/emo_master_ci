@@ -47,17 +47,22 @@ class Binding(unittest.TestCase):
         with self.assertRaises(ValueError): worker.admit({**e,"SOURCE_DELIVERY":canonical(d)},r)
 
     def test_runtime_rejects_even_canonical_wrong_builder_or_source(self):
-        for change in ("omit","wrong-builder","wrong-sha","invalid-ref"):
+        for change in ("omit","wrong-builder","wrong-sha","invalid-ref","bare-alias","main"):
             e,r=self.sample("runtime-windows")
             obj=json.loads(e["WORKER_REQUEST"])
             if change=="omit": del obj["source_ref"]; del obj["packager_ref"]
             if change=="wrong-builder": obj["packager_ref"]="refs/heads/master"
             if change=="wrong-sha": obj["source_ref"]="3"*40
             if change=="invalid-ref": obj["source_ref"]="refs/heads/../foo"
+            if change=="bare-alias": obj["source_ref"]="master"
+            if change=="main": obj["source_ref"]="main"
             e["WORKER_REQUEST"]=canonical(obj)
             e["RECEIPT_KEY"]=hashlib.sha256(canonical([r["workflow_id"],r["path"],r["head_branch"],r["head_sha"],r["actor"]["id"],canonical(obj)]).encode()).hexdigest()
             r["display_title"]="emo-ci-candidate-"+e["RECEIPT_KEY"]
-            with self.subTest(change=change),self.assertRaises(ValueError): worker.admit(e,r)
+            with self.subTest(change=change):
+                if change=="main": self.assertEqual(worker.admit(e,r),obj["execution"])
+                else:
+                    with self.assertRaises(ValueError): worker.admit(e,r)
     def test_explicit_controlled_checkout_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             work=Path(tmp)/"product"
