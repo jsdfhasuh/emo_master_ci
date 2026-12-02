@@ -19,6 +19,8 @@ class Binding(unittest.TestCase):
         wire={"schema":1,"source_run":31,"source_attempt":1,"artifact_id":51,"artifact_digest":"sha256:"+"4"*64,
             "head":"2"*40,"execution":"2"*40,"pr":None,"base":None,"route":route}
         if route=="runtime-windows": wire.update(source_ref="2"*40,packager_ref="e0204fe6fe83b0f31818d88e4f296c70e230d172")
+        if route=="web": wire["source_event"]="push"
+        if route=="release-source": wire["release_ref"]="refs/tags/v1.2.3"
         tag="ci-worker-source-v1"
         key=hashlib.sha256(canonical([402,path,tag,"1"*40,271,canonical(wire)]).encode()).hexdigest()
         e=dict(WORKER_ROUTE=route,RECEIPT_KEY=key,WORKER_REQUEST=canonical(wire),GITHUB_REF_NAME=tag,

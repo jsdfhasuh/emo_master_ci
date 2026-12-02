@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,20 +16,23 @@ SPANS = [(30, 30, 'pwsh'), (34, 51, 'python'), (56, 59, 'pwsh'), (64, 78, 'pytho
 DIGEST = "1eee7e2f9b19b2c1e9da73f402c33d6d54f7e1535995914216b4abaf9ac16aa4"
 
 def steps(text):
-    if hashlib.sha256(text.encode()).hexdigest() != DIGEST:
+    gate = "    if: vars.EMO_CI_EXECUTOR_STOP != 'public'\n"
+    if text.count(gate) == 1:
+        text = text.replace(gate, "", 1)
+    if hashlib.sha256(text.encode()).hexdigest() not in (DIGEST, "550f05bfeae448f345f2c31eecbdc6224a9f5a8befa398442c3ec95b390e3d23"):
         raise ValueError("recipe_identity")
     lines = text.splitlines()
     return [(shell, "\n".join(line[10:] for line in lines[first-1:last])+"\n"
              if first != last else lines[first-1].split("run: ", 1)[1]+"\n")
             for first,last,shell in SPANS]
 
-def child_environment(parent, root, product):
+def child_environment(parent, root, product, source_sha):
     keep = {"SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATHEXT","PATH","USERPROFILE",
             "APPDATA","LOCALAPPDATA","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMDATA",
             "NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE","HOMEDRIVE","HOMEPATH"}
     env = {k:v for k,v in parent.items() if k.upper() in keep}
     env.update(TEMP=str(root), TMP=str(root), RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(product),
-               GITHUB_SHA=SOURCE, GITHUB_RUN_ID=parent["GITHUB_RUN_ID"],
+               GITHUB_SHA=source_sha, GITHUB_RUN_ID=parent["GITHUB_RUN_ID"],
                GITHUB_RUN_ATTEMPT=parent["GITHUB_RUN_ATTEMPT"], QT_QPA_PLATFORM="offscreen",
                PYTHONUNBUFFERED="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     return env
@@ -36,9 +40,18 @@ def child_environment(parent, root, product):
 def main():
     product = Path(sys.argv[1]).resolve()
     controller = Path(__file__).resolve().parents[1]
-    requested = json.loads((controller/".github/diagnostic-activation/stop-original-v2.json").read_text(encoding="utf-8"))
-    if requested != {"product_sha":SOURCE,"profile":"stop-original-v2","validation":"outer_pytest_cli_isolation"}:
-        raise ValueError("activation_identity")
+    if len(sys.argv) == 3 and sys.argv[2] == "--bound-source":
+        source_sha = os.environ["SOURCE_SHA"]
+        if not re.fullmatch(r"[0-9a-f]{40}", source_sha) or source_sha == "0" * 40:
+            raise ValueError("invalid_bound_source")
+    elif len(sys.argv) == 2:
+        # The old, independent shadow workflow retains its fixed activation.
+        source_sha = SOURCE
+        requested = json.loads((controller/".github/diagnostic-activation/stop-original-v2.json").read_text(encoding="utf-8"))
+        if requested != {"product_sha":SOURCE,"profile":"stop-original-v2","validation":"outer_pytest_cli_isolation"}:
+            raise ValueError("activation_identity")
+    else:
+        raise ValueError("invalid_invocation")
     public_head = subprocess.check_output(["git","-C",str(controller),"rev-parse","HEAD"],text=True).strip()
     if public_head != os.environ["GITHUB_WORKFLOW_SHA_FIXED"]:
         raise ValueError("controller_identity")
@@ -46,10 +59,10 @@ def main():
     base.mkdir()
     scratch = base / "scratch"
     scratch.mkdir()
-    env = child_environment(os.environ,scratch,product)
-    if subprocess.check_output(["git","-C",str(product),"rev-parse","HEAD"],text=True).strip()!=SOURCE:
+    env = child_environment(os.environ,scratch,product,source_sha)
+    if subprocess.check_output(["git","-C",str(product),"rev-parse","HEAD"],text=True).strip()!=source_sha:
         raise ValueError("product_identity")
-    receipt = {"product":SOURCE,"controller":os.environ["GITHUB_WORKFLOW_SHA_FIXED"],
+    receipt = {"product":source_sha,"controller":os.environ["GITHUB_WORKFLOW_SHA_FIXED"],
                "run":env["GITHUB_RUN_ID"],"attempt":env["GITHUB_RUN_ATTEMPT"],"stages":[]}
     def save():
         f=base/"status.tmp"; f.write_text(json.dumps(receipt),encoding="ascii"); f.replace(base/"status.json")

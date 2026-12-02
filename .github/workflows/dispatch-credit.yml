@@ -7,6 +7,10 @@ on:
         description: Opaque exact broker request SHA-256 (not credentials)
         required: true
         type: string
+      source_delivery:
+        description: Non-secret per-runner mailbox and certificate commitments from the private broker
+        required: false
+        type: string
       request:
         required: true
         type: string
@@ -35,13 +39,30 @@ jobs:
       - name: Verify diagnostic receipt and exact live SHA
         id: verify
         env:
+          CONTROLLED: ${{ vars.EMO_CI_CONTROLLED_SOURCE_ENABLED }}
+          SOURCE_DELIVERY: ${{ inputs.source_delivery }}
+          BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
+          PINNED_WORKER_SHA: ${{ vars.EMO_CI_CANDIDATE_WORKER_SHA }}
+          ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          PUB_RUN_READ_TOKEN: ${{ github.token }}
+          RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: credit
           WORKER_CONTROLLER_SHA: ${{ github.workflow_sha }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
-        run: python3 scripts/ci_cutover/verify_web_display_ingress.py
+        shell: bash
+        run: |
+          if [[ "$CONTROLLED" == "true" && -n "$SOURCE_DELIVERY" ]]; then
+            exec python3 -I ci-source/bundle/controlled_worker.py admit
+          elif [[ ( -z "$CONTROLLED" || "$CONTROLLED" == "false" ) && -z "$SOURCE_DELIVERY" ]]; then
+            exec python3 scripts/ci_cutover/verify_web_display_ingress.py
+          fi
+          echo "source_mode_mismatch" >&2; exit 1
   control:
     needs: admit
+    permissions:
+      contents: read
+      issues: read
     runs-on: windows-latest
     timeout-minutes: 36
     defaults:
@@ -58,7 +79,18 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: controller
           persist-credentials: false
+      - name: Receive broker-bound detached product checkout
+        if: inputs.source_delivery != ''
+        uses: ./controller/.github/actions/controlled-source
+        with:
+          delivery: ${{ inputs.source_delivery }}
+          lane: credit
+          execution-sha: ${{ needs.admit.outputs.execution_sha }}
+          mailbox-issue: ${{ vars.EMO_CI_CONTROLLED_SOURCE_MAILBOX_ISSUE }}
+          actor-id: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
+          mailbox-token: ${{ github.token }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.source_delivery == ''
         with:
           path: product
           repository: jsdfhasuh/emo_master
@@ -98,7 +130,7 @@ jobs:
         env:
           GITHUB_WORKFLOW_SHA_FIXED: ${{ github.workflow_sha }}
         run: |
-          python -I ../controller/scripts/runtime_credit_recipe.py .
+          python -I ../controller/scripts/runtime_credit_recipe.py . --bound-source
           exit $LASTEXITCODE
       - id: seal
         if: ${{ always() && steps.bootstrap.outcome == 'success' }}
@@ -118,3 +150,31 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+      - name: Seal actual 384 PNG files in four separate encrypted streams
+        if: inputs.source_delivery != ''
+        id: actual
+        shell: pwsh
+        env:
+          RECIPIENT: ${{ vars.CI_EVIDENCE_RECIPIENT_V2 }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          python -I ../controller/scripts/credit_pack_bytes.py
+          exit $LASTEXITCODE
+      - name: Upload four distinct ciphertext bundles (no plaintext)
+        if: ${{ !cancelled() && steps.actual.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: credit-actual-384-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/credit-actual-arm-0.tar.age
+            ${{ runner.temp }}/credit-actual-arm-1.tar.age
+            ${{ runner.temp }}/credit-actual-arm-2.tar.age
+            ${{ runner.temp }}/credit-actual-arm-3.tar.age
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Remove controlled checkout
+        if: always() && inputs.source_delivery != ''
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python -I controller/ci-source/bundle/controlled_worker.py cleanup-product
