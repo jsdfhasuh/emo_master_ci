@@ -72,7 +72,7 @@ jobs:
         run: python3 controller/scripts/ci_cutover/runtime_windows_ingress.py
   windows:
     needs: admit
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@87a95ec731935fbdd76e715c1b8025ac1600a449
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@a167ebbfafbf804b77a98c868610483de3428b4e
     permissions:
       contents: read
       issues: read
