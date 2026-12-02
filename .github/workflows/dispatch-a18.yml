@@ -41,7 +41,6 @@ jobs:
         env:
           CONTROLLED: ${{ vars.EMO_CI_CONTROLLED_SOURCE_ENABLED }}
           SOURCE_DELIVERY: ${{ inputs.source_delivery }}
-          RECEIPT_KEY: ${{ inputs.receipt_key }}
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
           PINNED_WORKER_SHA: ${{ vars.EMO_CI_CANDIDATE_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
