@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -36,8 +38,43 @@ if any(needs(paths, webCovered=covered) is not expected
 """
 
 
+def cleanup(root):
+    def remove_readonly_pack(remove, path, error):
+        file = Path(path)
+        # Git for Windows marks generated pack/index files readonly. Never
+        # change permissions on links, product paths, or unrelated failures.
+        try:
+            file.relative_to(root / "checkout" / ".git" / "objects" / "pack")
+        except ValueError:
+            raise error[1] from None
+        mode = file.lstat().st_mode
+        if not isinstance(error[1], PermissionError) or not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+            raise error[1]
+        file.chmod(mode | stat.S_IWRITE)
+        remove(path)
+
+    if root.exists():
+        shutil.rmtree(root, onerror=remove_readonly_pack)
+    if os.path.lexists(root):
+        raise ValueError("source proof working directory remains")
+
+
 def run():
     root = Path(os.environ["RUNNER_TEMP"]) / "source-bundle-proof"
+    if sys.argv[1:] == ["cleanup"]:
+        cleanup(root)
+        print("source_bundle_cleanup_verified", flush=True)
+        return
+    if sys.argv[1:] == ["cleanup-smoke"]:
+        pack = root / "checkout" / ".git" / "objects" / "pack" / "pack-smoke.idx"
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"synthetic read-only Git pack index")
+        pack.chmod(stat.S_IREAD)
+        if pack.stat().st_mode & stat.S_IWRITE:
+            raise ValueError("cleanup smoke did not create a read-only file")
+        cleanup(root)
+        print("source_bundle_readonly_pack_cleanup_verified", flush=True)
+        return
     if sys.argv[1:] == ["key"]:
         root.mkdir(mode=0o700)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:3072",
