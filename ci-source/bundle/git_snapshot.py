@@ -86,10 +86,8 @@ def cleanup_source_stage(root):
         file = Path(path)
         # Git for Windows marks generated pack/index files readonly. Never
         # change permissions on links, product paths, or unrelated failures.
-        try:
-            file.relative_to(root / "checkout" / ".git" / "objects" / "pack")
-        except ValueError:
-            raise error[1] from None
+        if remove not in (os.unlink, os.remove) or file.parent != root / "checkout" / ".git" / "objects" / "pack":
+            raise error[1]
         mode = file.lstat().st_mode
         if not isinstance(error[1], PermissionError) or not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
             raise error[1]
