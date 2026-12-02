@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from git_snapshot import restore_checkout
+from git_snapshot import cleanup_source_stage, restore_checkout
 
 
 class GitSnapshotTest(unittest.TestCase):
@@ -49,6 +49,19 @@ class GitSnapshotTest(unittest.TestCase):
                 self.restore(**{field: "0" * (64 if field == "digest" else 40)})
             self.assertFalse((self.root / "received").exists())
             self.assertEqual(sorted(x.name for x in self.root.iterdir()), ["source", "source.bundle"])
+
+
+class CleanupSourceStageTests(unittest.TestCase):
+    def test_removes_readonly_git_pack_in_stage(self):
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "stage"
+            index = root / "checkout" / ".git" / "objects" / "pack" / "pack-test.idx"
+            index.parent.mkdir(parents=True)
+            index.write_bytes(b"test")
+            index.chmod(stat.S_IREAD)
+            cleanup_source_stage(root)
+            self.assertFalse(root.exists())
 
 
 if __name__ == "__main__":
