@@ -1,9 +1,6 @@
 name: Isolated private source transfer fixture (no product execution)
 run-name: source-fixture ${{ inputs.platform }} ${{ inputs.mode }} ${{ inputs.nonce }}
 on:
-  push:
-    branches: [dot/phase4-source-fixture-review]
-    paths: ['ci-source/bundle/hosted_proof.py', '.github/workflows/source-transport-fixture.yml']
   workflow_dispatch:
     inputs:
       mode: {type: choice, required: true, options: [receive, relay, bundle-proof]}
@@ -18,27 +15,6 @@ concurrency:
   group: source-fixture-${{ inputs.platform }}-${{ inputs.mode }}-${{ inputs.nonce }}
   cancel-in-progress: false
 jobs:
-  readonly-cleanup-smoke:
-    if: >-
-      github.event_name == 'push' && github.repository_id == '1468905732' &&
-      github.actor_id == '49879362' && github.ref == 'refs/heads/dot/phase4-source-fixture-review'
-    runs-on: windows-2025
-    timeout-minutes: 5
-    permissions: {contents: read}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: ci-source
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.10"
-      - run: python ci-source/bundle/hosted_proof.py cleanup-smoke
-
   fixture:
     if: >-
       inputs.mode != 'bundle-proof' && github.repository_id == '1468905732' && github.actor_id == '49879362' &&

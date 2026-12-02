@@ -5,6 +5,8 @@ import hmac
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -76,3 +78,25 @@ def restore_checkout(bundle, destination, *, commit, tree, digest):
             raise ValueError("unexpected materialized checkout")
         work.rename(destination)
     return destination
+
+def cleanup_source_stage(root):
+    """Remove a dedicated source stage containing its 'checkout' subdir."""
+    root = Path(root).absolute()
+    def remove_readonly_pack(remove, path, error):
+        file = Path(path)
+        # Git for Windows marks generated pack/index files readonly. Never
+        # change permissions on links, product paths, or unrelated failures.
+        if remove not in (os.unlink, os.remove) or file.parent != root / "checkout" / ".git" / "objects" / "pack":
+            raise error[1]
+        mode = file.lstat().st_mode
+        if not isinstance(error[1], PermissionError) or not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+            raise error[1]
+        file.chmod(mode | stat.S_IWRITE)
+        remove(path)
+
+    if root.exists():
+        shutil.rmtree(root, onerror=remove_readonly_pack)
+    if os.path.lexists(root):
+        raise ValueError("source proof working directory remains")
+
+

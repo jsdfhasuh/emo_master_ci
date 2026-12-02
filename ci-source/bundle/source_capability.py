@@ -85,3 +85,4 @@ def request_commitment(key):
 def receipt_mac(data, key):
     message = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     return hmac.new(key, b"emo-source-envelope-v2\0" + message, hashlib.sha256).hexdigest()
+
