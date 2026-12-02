@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 
+from git_snapshot import _git
 from source_receive import MailboxUnavailable, receive_from_mailbox
 
 
@@ -47,9 +48,6 @@ def run():
         return
     if sys.argv[1:] != ["receive"]:
         raise ValueError("unrecognized mode")
-    approved = json.loads(os.environ["APPROVED_ARTIFACT_HOSTS"])
-    if not isinstance(approved, list) or not approved:
-        raise ValueError("missing approved artifact hosts")
     request = os.environ["PROOF_NONCE"]
     mailbox = dict(owner="jsdfhasuh", repo="emo_master_ci",
                    comment_id=positive("PROOF_COMMENT"), issue=positive("PROOF_ISSUE"),
@@ -61,16 +59,18 @@ def run():
                     source_sha=os.environ["PROOF_SOURCE_SHA"], worker_sha=os.environ["GITHUB_SHA"])
     if expected["source_sha"] != "d72b313ac803bfd3824e5fdc83128ffbe73a08b6":
         raise ValueError("product probe source is not the reviewed public commit")
+    print("source_bundle_stage=authenticated_retrieval", flush=True)
     deadline = time.monotonic() + 600
     read_token = os.environ.pop("MAILBOX_READ_TOKEN", None)
     while time.monotonic() < deadline:
         try:
             receive_from_mailbox(**mailbox, private_key=root/"recipient.key", expected=expected,
-                                 allowed_hosts=set(approved), destination=root/"checkout",
+                                 allowed_hosts=None, broker_redirect=True, destination=root/"checkout",
                                  read_token=read_token)
         except MailboxUnavailable:
             time.sleep(5)
             continue
+        print("source_bundle_stage=checkout_verified", flush=True)
         del read_token
         (root/"recipient.key").unlink()
         checkout = (root/"checkout").resolve()
@@ -85,6 +85,8 @@ def run():
         report = {"verified_source_sha": expected["source_sha"], "worker_sha": expected["worker_sha"],
                   "run": expected["worker_run"], "attempt": expected["worker_attempt"],
                   "platform": os.environ["RUNNER_OS"], "request": request, "execution": "ci-scope-v1"}
+        report["tracked_entries"] = _git(checkout, "ls-files", "-z", read=True).count(b"\0")
+        report["tree"] = _git(checkout, "rev-parse", "HEAD^{tree}", read=True).decode().strip()
         (root / "proof.json").write_text(json.dumps(report), encoding="utf-8")
         return
     raise ValueError("source mailbox was not ready before timeout")
@@ -96,3 +98,4 @@ if __name__ == "__main__":
     except Exception:
         print("source_bundle_hosted_proof_refused", file=sys.stderr)
         sys.exit(1)
+

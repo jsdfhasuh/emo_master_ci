@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import zipfile
 
 from git_snapshot import MAX_BUNDLE, restore_checkout
-from source_capability import parse_capability
+from source_capability import parse_capability, receipt_mac, request_commitment
 
 MAX_ZIP = MAX_BUNDLE + 2 * 1024**2
 MAX_DER = 16 * 1024
@@ -35,7 +35,7 @@ def _open(url):
     return urllib.request.build_opener(_NoRedirect()).open(url, timeout=12)
 
 
-def read_comment(owner, repo, comment_id, *, issue, author, request, read_token=None):
+def read_comment(owner, repo, comment_id, *, issue, author, request, read_token=None, broker_redirect=False):
     """Accept only the configured owner and one exact repository/issue/slot."""
     if (not all(re.fullmatch(r"[A-Za-z0-9_.-]+", x) for x in (owner, repo))
             or not re.fullmatch(r"[a-f0-9]{64}", request)
@@ -56,7 +56,8 @@ def read_comment(owner, repo, comment_id, *, issue, author, request, read_token=
         if (data["id"] != comment_id or data["user"]["id"] != author
                 or data["issue_url"] != f"{root}/issues/{issue}"):
             raise ValueError("unexpected comment identity")
-        prefix = f"emo-source-capability-v1 {request}\n"
+        version = 2 if broker_redirect else 1
+        prefix = f"emo-source-capability-v{version} {request}\n"
         if not data["body"].startswith(prefix):
             raise ValueError("unexpected comment request")
         sealed = base64.b64decode(data["body"][len(prefix):], validate=True)
@@ -67,41 +68,48 @@ def read_comment(owner, repo, comment_id, *, issue, author, request, read_token=
         raise MailboxUnavailable("source mailbox unavailable or untrusted") from None
 
 
-def _download(url, target, digest):
+def _download(url, target, digest, size=None, expires_at=None):
     result = hashlib.sha256()
     deadline = time.monotonic() + 600
     count = 0
     try:
+        if expires_at is not None and time.time() >= expires_at:
+            raise ValueError("source link expired before download")
         with _open(url) as response, target.open("xb") as output:
+            if response.status != 200:
+                raise ValueError("unexpected download status")
             while chunk := response.read(1024**2):
                 count += len(chunk)
-                if count > MAX_ZIP or time.monotonic() >= deadline:
+                if count > (size if size is not None else MAX_ZIP) or time.monotonic() >= deadline:
                     raise ValueError("archive download bound")
                 output.write(chunk)
                 result.update(chunk)
     except (OSError, ValueError):
         # A signed redirect is a credential; never print the URL or wire errors.
         raise ValueError("source archive download refused") from None
-    if not count or not hmac.compare_digest(result.hexdigest(), digest):
+    if not count or (size is not None and count != size) or not hmac.compare_digest(result.hexdigest(), digest):
         raise ValueError("source archive SHA256 mismatch")
 
 
 def receive_snapshot(payload, expected, allowed_hosts, destination, *,
-                     decrypt_bundle, bundle_sha256, tree, now=None):
+                     decrypt_bundle, bundle_sha256, tree, now=None, broker_redirect=False):
     """Restore an exact snapshot only after authenticated mailbox/CMS validation.
 
     decrypt_bundle takes the encrypted member path and a fresh output path.
     The authenticated sender supplies bundle_sha256, tree and payload together.
     """
     manifest, url = parse_capability(
-        payload, expected, int(time.time()) if now is None else now, allowed_hosts)
+        payload, expected, int(time.time()) if now is None else now, allowed_hosts, broker_redirect=broker_redirect)
     destination = Path(destination).absolute()
     with TemporaryDirectory(prefix=".source-delivery-", dir=destination.parent) as tmp:
         stage = Path(tmp)
         archive = stage / "artifact.zip"
         encrypted = stage / "snapshot.cms"
         bundle = stage / "source.bundle"
-        _download(url, archive, manifest["archive_sha256"])
+        if broker_redirect:
+            _download(url, archive, manifest["archive_sha256"], manifest["archive_size"], manifest["expires_at"])
+        else:
+            _download(url, archive, manifest["archive_sha256"])
         try:
             with zipfile.ZipFile(archive) as zipped:
                 members = zipped.infolist()
@@ -136,10 +144,10 @@ def _decrypt(private_key, source, destination):
 
 def receive_from_mailbox(*, owner, repo, comment_id, issue, author, request,
                          private_key, expected, allowed_hosts, destination,
-                         read_token=None):
+                         read_token=None, broker_redirect=False):
     """Read the Broker-authenticated slot, bind the request, and restore Git."""
     sealed = read_comment(owner, repo, comment_id, issue=issue, author=author,
-                          request=request, read_token=read_token)
+                          request=request, read_token=read_token, broker_redirect=broker_redirect)
     destination = Path(destination).absolute()
     with TemporaryDirectory(prefix=".source-receipt-", dir=destination.parent) as tmp:
         stage = Path(tmp)
@@ -160,14 +168,24 @@ def receive_from_mailbox(*, owner, repo, comment_id, issue, author, request,
             if len(raw) > 8192:
                 raise ValueError("oversized receipt")
             data = json.loads(raw, object_pairs_hook=unique)
+            if broker_redirect:
+                key_text, mac = data.pop("key"), data.pop("mac")
+                if not re.fullmatch(r"[a-f0-9]{64}", key_text) or not re.fullmatch(r"[a-f0-9]{64}", mac):
+                    raise ValueError("invalid receipt authentication")
+                key = bytes.fromhex(key_text)
+                if not (hmac.compare_digest(request, request_commitment(key))
+                        and hmac.compare_digest(mac, receipt_mac(data, key))):
+                    raise ValueError("invalid receipt authentication")
             if (set(data) != {"request", "capability", "tree", "bundle_sha256"}
                     or data["request"] != request
                     or not re.fullmatch(r"[a-f0-9]{40}", data["tree"])
                     or not re.fullmatch(r"[a-f0-9]{64}", data["bundle_sha256"])):
                 raise ValueError("invalid receipt")
-        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             raise ValueError("invalid source receipt") from None
         payload = json.dumps(data["capability"], separators=(",", ":")).encode()
         return receive_snapshot(payload, expected, allowed_hosts, destination,
                                 decrypt_bundle=lambda src, dst: _decrypt(private_key, src, dst),
-                                bundle_sha256=data["bundle_sha256"], tree=data["tree"])
+                                bundle_sha256=data["bundle_sha256"], tree=data["tree"],
+                                broker_redirect=broker_redirect)
+
