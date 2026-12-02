@@ -1,0 +1,182 @@
+"""Source acquisition for trusted dispatch only. No product code or private GitHub token."""
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_snapshot import cleanup_source_stage
+from source_receive import MailboxUnavailable, receive_from_mailbox, _NoRedirect
+
+PUBLIC = "jsdfhasuh/emo_master_ci"
+REPO_ID = 1468905732
+BROKER_ID = 1235125559
+ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
+    f"{osname}-{shard}" for osname in ("linux", "windows") for shard in ("runtime", "other"))),
+    "windows-package": ("dispatch-windows-package-candidate.yml", {"designer-validation"}),
+    "runtime-windows": ("dispatch-runtime-windows-candidate.yml", {"runtime-buildonly"})}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid controlled source binding")
+
+
+def digest(s, n):
+    require(type(s) is str and re.fullmatch(r"[0-9a-f]{%d}" % n, s) and s != "0"*n)
+    return s
+
+
+def number(x):
+    require(type(x) is int and 0 < x < 2**63)
+    return x
+
+
+def load(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs))
+        return result
+    require(type(raw) is str and raw.isascii() and 0 < len(raw) <= 4096)
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def delivery(raw, lanes):
+    data = load(raw)
+    require(isinstance(data, dict) and set(data) == {"broker_run", "broker_attempt", "slots"})
+    number(data["broker_run"])
+    number(data["broker_attempt"])
+    slots = data["slots"]
+    require(isinstance(slots, dict) and set(slots) == set(lanes))
+    for slot in slots.values():
+        require(isinstance(slot, dict) and set(slot) == {"comment", "commitment"})
+        number(slot["comment"])
+        digest(slot["commitment"], 64)
+    for field in ("comment", "commitment"):
+        require(len({s[field] for s in slots.values()}) == len(slots))
+    return data
+
+
+def admit(e, run):
+    route = e["WORKER_ROUTE"]
+    path = ".github/workflows/" + ROUTES[route][0]
+    delivery(e["SOURCE_DELIVERY"], ROUTES[route][1])
+    tag, sha = e["GITHUB_REF_NAME"], digest(e["ACTUAL_WORKFLOW_SHA"], 40)
+    actor = number(int(e["BROKER_ACTOR_ID"]))
+    require(e["GITHUB_REPOSITORY_ID"] == str(REPO_ID) and e["GITHUB_ACTOR_ID"] == str(actor)
+            and e["GITHUB_EVENT_NAME"] == "workflow_dispatch" and e["GITHUB_RUN_ATTEMPT"] == "1"
+            and re.fullmatch(r"ci-worker-[A-Za-z0-9._-]{1,96}", tag)
+            and e["GITHUB_REF"] == f"refs/tags/{tag}" and sha == e["PINNED_WORKER_SHA"] == e["GITHUB_SHA"]
+            and e["GITHUB_WORKFLOW_REF"] == f"{PUBLIC}/{path}@refs/tags/{tag}")
+    workflow = number(run["workflow_id"])
+    require(run["id"] == number(int(e["GITHUB_RUN_ID"])) and run["run_attempt"] == 1 and run["head_sha"] == sha
+            and run["head_branch"] == tag and run["path"] == path and run["actor"]["id"] == actor
+            and run["repository"]["id"] == REPO_ID and run["event"] == "workflow_dispatch"
+            and run["display_title"] == "emo-ci-candidate-" + e["RECEIPT_KEY"])
+    wire = e["WORKER_REQUEST"]
+    obj = load(wire)
+    fields = {"schema","source_run","source_attempt","artifact_id","artifact_digest","head","base","execution","pr","route"}
+    require(isinstance(obj, dict) and set(obj) == (fields | {"source_ref","packager_ref"} if route == "runtime-windows" else fields))
+    require(type(obj["schema"]) is int and obj["schema"] == 1 and obj["route"] == route)
+    for field in ("source_run","source_attempt","artifact_id"):
+        number(obj[field])
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}",obj["artifact_digest"]))
+    digest(obj["head"],40)
+    execution = digest(obj["execution"],40)
+    if obj["pr"] is not None:
+        require(route != "runtime-windows")
+        number(obj["pr"]); digest(obj["base"],40)
+    else:
+        require(obj["base"] is None and (route == "runtime-windows" or obj["head"] == execution))
+    if route == "runtime-windows":
+        ref = obj["source_ref"]
+        require(obj["packager_ref"] == "e0204fe6fe83b0f31818d88e4f296c70e230d172")
+        require(type(ref) is str and 0 < len(ref) <= 200)
+        if re.fullmatch(r"[0-9a-f]{40}", ref):
+            require(ref == execution)
+        else:
+            # The private broker independently resolves an allowed ref to execution.
+            require(re.fullmatch(r"refs/(?:heads|tags)/[A-Za-z0-9][A-Za-z0-9_./-]*", ref)
+                    and ".." not in ref and "//" not in ref and not ref.endswith((".", "/", ".lock")))
+    canonical = lambda value: json.dumps(value,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+    require(wire == canonical(obj))
+    expected_key = hashlib.sha256(canonical([workflow,path,tag,sha,actor,wire]).encode("ascii")).hexdigest()
+    require(hmac.compare_digest(digest(e["RECEIPT_KEY"],64),expected_key))
+    return execution
+
+
+def read_run(e):
+    run_id = number(int(e["GITHUB_RUN_ID"]))
+    request = urllib.request.Request(f"https://api.github.com/repos/{PUBLIC}/actions/runs/{run_id}",
+               headers={"Authorization": "Bearer "+e["PUB_RUN_READ_TOKEN"], "Accept":"application/vnd.github+json"})
+    with urllib.request.build_opener(_NoRedirect()).open(request,timeout=20) as response:
+        raw=response.read(2**20+1)
+    require(len(raw)<=2**20)
+    return json.loads(raw)
+
+
+def main(cmd, e):
+    if cmd == "admit":
+        sha = admit(e, read_run(e))
+        with open(e["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
+            out.write(f"execution_sha={sha}\nrelease_tag=\n")
+        return
+    if cmd == "cleanup-product":
+        workspace = Path(e["GITHUB_WORKSPACE"]).resolve()
+        checkout = workspace/"product"
+        if os.path.lexists(checkout):
+            require(checkout.is_dir() and not checkout.is_symlink() and checkout.resolve() == checkout)
+            stage = Path(tempfile.mkdtemp(prefix=".controlled-cleanup-", dir=workspace))
+            checkout.rename(stage/"checkout")
+            cleanup_source_stage(stage)
+        return
+    lane = e["SOURCE_LANE"]
+    lanes = next(lanes for _,lanes in ROUTES.values() if lane in lanes)
+    data = delivery(e["SOURCE_DELIVERY"], lanes)
+    slot = data["slots"][lane]
+    root = Path(e["RUNNER_TEMP"]).resolve()/"controlled-source-recipient"
+    key = root/"recipient.key"
+    if cmd == "cleanup":
+        if root.exists():
+            cleanup_source_stage(root)
+        return
+    if cmd == "key":
+        root.mkdir(mode=0o700)
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:3072","-nodes","-days","1",
+            "-subj","/CN=controlled-source","-keyout",str(key),"-out",str(root/"recipient.pem")],
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60,check=True)
+        with open(e["GITHUB_OUTPUT"],"a",encoding="ascii") as out:
+            out.write(f"artifact=source-recipient-{lane}-{slot['commitment']}\n")
+        return
+    require(cmd == "receive")
+    expected = {"origin_repository": BROKER_ID, "origin_run": data["broker_run"],
+        "origin_attempt":data["broker_attempt"],"worker_repository":REPO_ID,
+        "worker_run":number(int(e["GITHUB_RUN_ID"])),"worker_attempt":number(int(e["GITHUB_RUN_ATTEMPT"])),
+        "source_sha":digest(e["EXECUTION_SHA"],40),"worker_sha":digest(e["GITHUB_SHA"],40)}
+    until = time.monotonic()+600
+    while True:
+        try:
+            receive_from_mailbox(owner="jsdfhasuh",repo="emo_master_ci",comment_id=slot["comment"],
+                issue=number(int(e["SOURCE_MAILBOX_ISSUE"])),author=number(int(e["BROKER_ACTOR_ID"])),
+                request=slot["commitment"], private_key=key, expected=expected, allowed_hosts=None,
+                destination=Path(e["GITHUB_WORKSPACE"]).resolve()/"product", read_token=e["MAILBOX_TOKEN"],
+                broker_redirect=True)
+            break
+        except MailboxUnavailable:
+            if time.monotonic() >= until: raise
+            time.sleep(5)
+    key.unlink()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1], os.environ)
+    except Exception:
+        raise SystemExit("controlled_source=refused") from None

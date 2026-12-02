@@ -1,0 +1,43 @@
+name: Receive a broker-authorized exact product checkout
+description: Restores a verified detached workspace/product; only a public recipient certificate leaves this job.
+inputs:
+  delivery: {required: true, description: Public request slots}
+  lane: {required: true, description: Exact registered worker lane}
+  execution-sha: {required: true, description: Broker-admitted product commit}
+  mailbox-issue: {required: true, description: Trusted public mailbox issue number}
+  actor-id: {required: true, description: Pinned private broker actor ID}
+  mailbox-token: {required: true, description: Current public job read-only token}
+runs:
+  using: composite
+  steps:
+    - name: Generate an ephemeral per-job certificate
+      id: key
+      shell: bash
+      env:
+        SOURCE_LANE: ${{ inputs.lane }}
+        SOURCE_DELIVERY: ${{ inputs.delivery }}
+      run: python -I "$GITHUB_ACTION_PATH/../../../ci-source/bundle/controlled_worker.py" key
+    - name: Publish only the public recipient certificate
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ steps.key.outputs.artifact }}
+        path: ${{ runner.temp }}/controlled-source-recipient/recipient.pem
+        if-no-files-found: error
+        retention-days: 1
+    - name: Restore verified product snapshot
+      shell: bash
+      env:
+        SOURCE_LANE: ${{ inputs.lane }}
+        SOURCE_DELIVERY: ${{ inputs.delivery }}
+        EXECUTION_SHA: ${{ inputs.execution-sha }}
+        SOURCE_MAILBOX_ISSUE: ${{ inputs.mailbox-issue }}
+        BROKER_ACTOR_ID: ${{ inputs.actor-id }}
+        MAILBOX_TOKEN: ${{ inputs.mailbox-token }}
+      run: python -I "$GITHUB_ACTION_PATH/../../../ci-source/bundle/controlled_worker.py" receive
+    - name: Remove temporary recipient keys before product execution
+      if: always()
+      shell: bash
+      env:
+        SOURCE_LANE: ${{ inputs.lane }}
+        SOURCE_DELIVERY: ${{ inputs.delivery }}
+      run: python -I "$GITHUB_ACTION_PATH/../../../ci-source/bundle/controlled_worker.py" cleanup

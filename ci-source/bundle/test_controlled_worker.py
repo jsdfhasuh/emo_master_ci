@@ -1,0 +1,86 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import controlled_worker as worker
+
+def canonical(x):
+    return json.dumps(x,sort_keys=True,separators=(",",":"))
+
+class Binding(unittest.TestCase):
+    def sample(self,route="source"):
+        name, lanes=worker.ROUTES[route]
+        path=".github/workflows/"+name
+        wire={"schema":1,"source_run":31,"source_attempt":1,"artifact_id":51,"artifact_digest":"sha256:"+"4"*64,
+            "head":"2"*40,"execution":"2"*40,"pr":None,"base":None,"route":route}
+        if route=="runtime-windows": wire.update(source_ref="2"*40,packager_ref="e0204fe6fe83b0f31818d88e4f296c70e230d172")
+        tag="ci-worker-source-v1"
+        key=hashlib.sha256(canonical([402,path,tag,"1"*40,271,canonical(wire)]).encode()).hexdigest()
+        e=dict(WORKER_ROUTE=route,RECEIPT_KEY=key,WORKER_REQUEST=canonical(wire),GITHUB_REF_NAME=tag,
+          GITHUB_REPOSITORY_ID=str(worker.REPO_ID),GITHUB_SHA="1"*40,ACTUAL_WORKFLOW_SHA="1"*40,PINNED_WORKER_SHA="1"*40,
+          GITHUB_EVENT_NAME="workflow_dispatch",GITHUB_ACTOR_ID="271",BROKER_ACTOR_ID="271",GITHUB_RUN_ID="311",
+          GITHUB_RUN_ATTEMPT="1",GITHUB_REF="refs/tags/"+tag,GITHUB_WORKFLOW_REF=f"{worker.PUBLIC}/{path}@refs/tags/{tag}",
+          SOURCE_DELIVERY=canonical({"broker_run":191,"broker_attempt":1,"slots":{lane:{"comment":i,"commitment":str(i)*64} for i,lane in enumerate(sorted(lanes),1)}}))
+        run=dict(workflow_id=402,id=311,run_attempt=1,head_sha="1"*40,head_branch=tag,path=path,actor={"id":271},
+            repository={"id":worker.REPO_ID},event="workflow_dispatch",display_title="emo-ci-candidate-"+key)
+        return e,run
+
+    def test_exact_requests(self):
+        for route in worker.ROUTES:
+            with self.subTest(route=route):
+                self.assertEqual(worker.admit(*self.sample(route)),"2"*40)
+
+    def test_reject_ambiguous_or_wrong(self):
+        e,r=self.sample()
+        for field in ("GITHUB_REF","RECEIPT_KEY","PINNED_WORKER_SHA","WORKER_ROUTE","BROKER_ACTOR_ID","SOURCE_DELIVERY"):
+            with self.subTest(field=field),self.assertRaises((KeyError,ValueError)):
+                worker.admit({**e,field:"not-valid"},r)
+        for k in ("head_sha","id","run_attempt","head_branch","display_title","workflow_id"):
+            with self.subTest(field=k), self.assertRaises(ValueError):
+                worker.admit(e,{**r,k:"wrong"})
+        d=json.loads(e["SOURCE_DELIVERY"]); d["slots"]["windows-runtime"]=d["slots"]["linux-runtime"]
+        with self.assertRaises(ValueError): worker.admit({**e,"SOURCE_DELIVERY":canonical(d)},r)
+
+    def test_runtime_rejects_even_canonical_wrong_builder_or_source(self):
+        for change in ("omit","wrong-builder","wrong-sha","invalid-ref"):
+            e,r=self.sample("runtime-windows")
+            obj=json.loads(e["WORKER_REQUEST"])
+            if change=="omit": del obj["source_ref"]; del obj["packager_ref"]
+            if change=="wrong-builder": obj["packager_ref"]="refs/heads/master"
+            if change=="wrong-sha": obj["source_ref"]="3"*40
+            if change=="invalid-ref": obj["source_ref"]="refs/heads/../foo"
+            e["WORKER_REQUEST"]=canonical(obj)
+            e["RECEIPT_KEY"]=hashlib.sha256(canonical([r["workflow_id"],r["path"],r["head_branch"],r["head_sha"],r["actor"]["id"],canonical(obj)]).encode()).hexdigest()
+            r["display_title"]="emo-ci-candidate-"+e["RECEIPT_KEY"]
+            with self.subTest(change=change),self.assertRaises(ValueError): worker.admit(e,r)
+    def test_explicit_controlled_checkout_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)/"product"
+            work.mkdir();(work/"sample").write_text("fixture")
+            worker.main("cleanup-product",{"GITHUB_WORKSPACE":tmp})
+            self.assertEqual(list(Path(tmp).iterdir()),[])
+
+    def test_no_raw_key_after_receive(self):
+        e,_=self.sample()
+        with tempfile.TemporaryDirectory() as tmp:
+            e.update(SOURCE_LANE="linux-runtime",RUNNER_TEMP=tmp,GITHUB_WORKSPACE=tmp,
+                GITHUB_OUTPUT=str(Path(tmp)/"out"),EXECUTION_SHA="2"*40,SOURCE_MAILBOX_ISSUE="23",MAILBOX_TOKEN="only-read")
+            worker.main("key",e)
+            self.assertTrue((Path(tmp)/"controlled-source-recipient"/"recipient.pem").is_file())
+            with patch.object(worker,"receive_from_mailbox") as recv:
+                worker.main("receive",e)
+            args=recv.call_args.kwargs
+            self.assertEqual(args["expected"]["origin_run"],191)
+            self.assertEqual(args["expected"]["worker_run"],311)
+            self.assertEqual(args["expected"]["source_sha"],"2"*40)
+            self.assertTrue(args["broker_redirect"])
+            self.assertFalse(args["private_key"].exists())
+            worker.main("cleanup",e)
+            self.assertFalse((Path(tmp)/"controlled-source-recipient").exists())
+
+if __name__ == "__main__": unittest.main()
