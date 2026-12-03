@@ -34,7 +34,7 @@ def load_recipe(product):
         raise ValueError("unexpected product SHA")
     raw = read("show", f"HEAD:{WORKFLOW.as_posix()}")
     header = f"blob {len(raw)}\0".encode()
-    if sha1(header + raw).hexdigest() not in (WORKFLOW_BLOB, "1b549348647ecb72d26dcaa8008325a1caa55d8e", "54f2c370a067eecb34eba1fb5a330fb4cccc0cc0"):
+    if sha1(header + raw).hexdigest() not in (WORKFLOW_BLOB, "1b549348647ecb72d26dcaa8008325a1caa55d8e", "54f2c370a067eecb34eba1fb5a330fb4cccc0cc0", "fece715ed9927bf8ce366e5ac9eeb871694bb65a"):
         raise ValueError("unreviewed product Web workflow")
     return parse_recipe(raw)
 
