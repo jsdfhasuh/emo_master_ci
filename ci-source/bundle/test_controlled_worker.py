@@ -37,6 +37,16 @@ class Binding(unittest.TestCase):
             with self.subTest(route=route):
                 self.assertEqual(worker.admit(*self.sample(route)),"2"*40)
 
+    def test_native_source_uses_same_exact_binding_without_mailbox(self):
+        e, run = self.sample()
+        self.assertEqual(worker.admit({**e, "SOURCE_DELIVERY": ""}, run, ssh=True), "2"*40)
+        with self.assertRaises(ValueError):
+            worker.admit(e, run, ssh=True)
+        with self.assertRaises(ValueError):
+            worker.admit({**e, "SOURCE_DELIVERY": "", "GITHUB_ACTOR_ID": "272"}, run, ssh=True)
+        with self.assertRaises(ValueError):
+            worker.admit({**e, "SOURCE_DELIVERY": "", "RECEIPT_KEY": "f"*64}, run, ssh=True)
+
     def test_reject_ambiguous_or_wrong(self):
         e,r=self.sample()
         for field in ("GITHUB_REF","RECEIPT_KEY","PINNED_WORKER_SHA","WORKER_ROUTE","BROKER_ACTOR_ID","SOURCE_DELIVERY"):

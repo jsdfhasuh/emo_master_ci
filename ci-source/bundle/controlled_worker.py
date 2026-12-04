@@ -73,10 +73,13 @@ def delivery(raw, lanes):
     return data
 
 
-def admit(e, run):
+def admit(e, run, *, ssh=False):
     route = e["WORKER_ROUTE"]
     path = ".github/workflows/" + ROUTES[route][0]
-    delivery(e["SOURCE_DELIVERY"], ROUTES[route][1])
+    if ssh:
+        require(route == "source" and e["SOURCE_DELIVERY"] == "")
+    else:
+        delivery(e["SOURCE_DELIVERY"], ROUTES[route][1])
     tag, sha = e["GITHUB_REF_NAME"], digest(e["ACTUAL_WORKFLOW_SHA"], 40)
     actor = number(int(e["BROKER_ACTOR_ID"]))
     require(e["GITHUB_REPOSITORY_ID"] == str(REPO_ID) and e["GITHUB_ACTOR_ID"] == str(actor)
@@ -141,8 +144,8 @@ def read_run(e):
 
 
 def main(cmd, e):
-    if cmd == "admit":
-        sha = admit(e, read_run(e))
+    if cmd in ("admit", "admit-ssh"):
+        sha = admit(e, read_run(e), ssh=cmd == "admit-ssh")
         with open(e["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
             obj = load(e["WORKER_REQUEST"])
             tag = obj.get("release_ref", "").removeprefix("refs/tags/")
