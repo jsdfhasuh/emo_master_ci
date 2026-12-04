@@ -114,7 +114,7 @@ jobs:
       - name: Upload required shard manifest only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: source-shard-${{ matrix.platform }}-${{ matrix.shard }}
+          name: source-shard-${{ github.run_attempt }}-${{ matrix.platform }}-${{ matrix.shard }}
           path: product/build/ci-shard.json
           if-no-files-found: error
           retention-days: 7
@@ -134,9 +134,9 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
-          pattern: source-shard-*
+          pattern: source-shard-${{ github.run_attempt }}-*
           path: shards
       - name: Verify original partition and test coverage on both platforms
         run: |
-          python3 scripts/ci_shard_summary.py shards/source-shard-linux-runtime/ci-shard.json shards/source-shard-linux-other/ci-shard.json
-          python3 scripts/ci_shard_summary.py shards/source-shard-windows-runtime/ci-shard.json shards/source-shard-windows-other/ci-shard.json
+          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-linux-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-linux-other/ci-shard.json
+          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-windows-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-windows-other/ci-shard.json
