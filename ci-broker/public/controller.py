@@ -27,6 +27,8 @@ from github_broker_transport import (
 from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
+from prepare_worker import prepare
+from release_event import release_validation
 from product_queue import clear, locators, marker, signal
 from route_contexts import SUFFIX, context_for, matches
 from settlement import assess
@@ -39,6 +41,7 @@ PACKAGE_WORKFLOW_REVISIONS = {
     False: "9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20",
 }
 WORKFLOW = ".github/workflows/public-ci-control.yml"
+UNFINISHED = ("web", "capture", "a18", "stop", "sqlite-failure")
 P = f"/repos/{PRODUCT}"
 C = f"/repos/{PUBLIC}"
 S = f"/repos/{PRIVATE}"
@@ -305,9 +308,37 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
 def main():
     gh = GitHub(os.environ["EMO_CI_TOKEN"])
     api = preflight(gh)
-    store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
     event = os.environ["GITHUB_EVENT_NAME"]
     payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if event == "workflow_dispatch" and payload.get("inputs", {}).get("operation") == "prepare":
+        request_batch = payload["inputs"].get("route", "")
+        need(request_batch in {"", "remaining"}, "unsupported prepare input")
+        if request_batch:
+            need(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "do not retry a batch")
+            need(all(public_since(api, route) is None for route in UNFINISHED), "batch requires shadow routes")
+        created = prepare(gh, api)
+        if request_batch:
+            need(created, "batch only starts when first admitting the shared Worker")
+            failures = []
+            routes = [(route, "main") for route in UNFINISHED]
+            if release_origin := payload["inputs"].get("release_origin"):
+                if public_since(api, "release-source") is None:
+                    routes.append(("release-source", release_origin))
+                else:
+                    failures.append("release-source")
+            for route, product_ref in routes:
+                try:
+                    result = gh._request("POST", C + "/actions/workflows/public-ci-control.yml/dispatches", {
+                        "ref": "main", "inputs": {"operation": "dispatch", "route": route, "product_ref": product_ref},
+                        "return_run_details": True,
+                    }, expected=200)
+                    print(f"queued shadow {route}: {ident(result['workflow_run_id'])}", flush=True)
+                except (Refused, KeyError, ValueError, RuntimeError) as exc:
+                    print(f"queue result not confirmed for {route}: {type(exc).__name__}", flush=True)
+                    failures.append(route)
+            need(not failures, "one or more dispatch results not confirmed; inspect runs before retrying")
+        return
+    store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
     if event == "workflow_run":
         trigger = payload.get("workflow_run", {})
         allowed = {r[2] for r in ROUTES.values()}
@@ -344,8 +375,14 @@ def main():
         need(meta["path"] == path, "product workflow path changed")
         catalog[route] = ident(meta["id"]), path
     if operation == "dispatch":
-        requests = [manual(api, catalog, route=choices["route"], ref=choices["product_ref"],
-                           run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))]
+        route = choices["route"]
+        if route == "release-source":
+            need(switched[route] is None, "historical Release Source validation is shadow only")
+            requests = [release_validation(api, catalog[route], choices["product_ref"],
+                                           owner_id=OWNER, product_id=IDS[PRODUCT])]
+        else:
+            requests = [manual(api, catalog, route=route, ref=choices["product_ref"],
+                               run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))]
     else:
         requests = []
         for route, workflow in catalog.items():
