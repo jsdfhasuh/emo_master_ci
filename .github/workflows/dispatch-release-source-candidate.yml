@@ -20,7 +20,7 @@ jobs:
   ingress:
     if: >-
       github.repository_id == '1468905732' &&
-      github.ref == 'refs/tags/ci-worker-native-release-source-ssh-v1' &&
+      github.ref == 'refs/tags/ci-worker-native-release-source-ssh-v2' &&
       github.sha == vars.EMO_CI_NATIVE_RELEASE_SOURCE_WORKER_SHA &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
