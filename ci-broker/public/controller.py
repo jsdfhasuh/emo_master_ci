@@ -319,7 +319,7 @@ def main():
             target = sha(product_main["commit"]["sha"])
             if prepare(gh, api, focus=True):
                 result = gh._request("POST", C + "/actions/workflows/capture-v2-focused.yml/dispatches", {
-                    "ref": "ci-worker-qt-focus-v2", "inputs": {"target_sha": target}, "return_run_details": True,
+                    "ref": "ci-worker-qt-focus-v3", "inputs": {"target_sha": target}, "return_run_details": True,
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return
