@@ -18,6 +18,7 @@ from source_receive import MailboxUnavailable, receive_from_mailbox, _NoRedirect
 PUBLIC = "jsdfhasuh/emo_master_ci"
 REPO_ID = 1468905732
 BROKER_ID = 1235125559
+PRODUCT_ID = 1343796337
 ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
     f"{osname}-{shard}" for osname in ("linux", "windows") for shard in ("runtime", "other"))),
     "windows-package": ("dispatch-windows-package-candidate.yml", {"designer-validation"}),
@@ -102,18 +103,32 @@ def admit(e, run, *, ssh=False):
     fields = {"schema","source_run","source_attempt","artifact_id","artifact_digest","head","base","execution","pr","route"}
     extras = {"runtime-windows": {"source_ref", "packager_ref"}, "web": {"source_event"},
               "release-source": {"release_ref"}}
-    require(isinstance(obj, dict) and set(obj) == fields | extras.get(route, set()))
-    if route == "web":
+    require(isinstance(obj, dict) and type(obj.get("schema")) is int and obj.get("route") == route)
+    schema = obj["schema"]
+    if schema == 1:
+        require(set(obj) == fields | extras.get(route, set()))
+        number(obj["artifact_id"])
+        require(re.fullmatch(r"sha256:[a-f0-9]{64}", obj["artifact_digest"]))
+    else:
+        # A public control job authorizes the real GitHub event directly;
+        # there is no product-side Action runner or synthetic receipt artifact.
+        require(ssh and schema == 2)
+        direct = fields - {"artifact_id", "artifact_digest"} | {"source_repository", "source_event"}
+        require(set(obj) == direct | extras.get(route, set()))
+        require(type(obj["source_repository"]) is int and
+                obj["source_repository"] == (REPO_ID if obj["source_event"] == "workflow_dispatch" else PRODUCT_ID))
+        require((obj["source_event"] == "push" and obj["pr"] is None) if route == "release-source"
+                else (obj["source_event"] == "workflow_dispatch") if route == "runtime-windows"
+                else True)
+    if route == "web" or schema == 2:
         require(obj["source_event"] in ("push", "pull_request", "workflow_dispatch")
                 and (obj["source_event"] == "pull_request") == (obj["pr"] is not None))
     if route == "release-source":
         require(obj["pr"] is None and type(obj["release_ref"]) is str
                 and len(obj["release_ref"]) <= 200 and re.fullmatch(
                     r"refs/tags/v[0-9]+(?:\.[0-9]+){1,3}(?:[-.][A-Za-z0-9._-]+)?", obj["release_ref"]))
-    require(type(obj["schema"]) is int and obj["schema"] == 1 and obj["route"] == route)
-    for field in ("source_run","source_attempt","artifact_id"):
+    for field in ("source_run", "source_attempt"):
         number(obj[field])
-    require(re.fullmatch(r"sha256:[a-f0-9]{64}",obj["artifact_digest"]))
     digest(obj["head"],40)
     execution = digest(obj["execution"],40)
     if obj["pr"] is not None:

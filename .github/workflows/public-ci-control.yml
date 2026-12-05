@@ -1,0 +1,77 @@
+name: EmoMaster public CI control
+on:
+  workflow_run:
+    workflows:
+      - "Candidate event-bound Source worker (disabled)"
+      - "Candidate event-bound Source worker (SSH)"
+      - "Windows display session contract V2 proof"
+      - "Candidate event-bound Display worker (SSH)"
+      - "Public Web V2 shadow"
+      - "Candidate event-bound Web worker (SSH)"
+      - "Windows normal capture diagnostics (not acceptance) (event-bound)"
+      - "Candidate event-bound capture diagnostics (SSH)"
+      - "Windows A18 diagnostics V2 (not acceptance) (event-bound)"
+      - "Candidate event-bound a18 diagnostics (SSH)"
+      - "Windows STOP diagnostics V2 (not acceptance) (event-bound)"
+      - "Candidate event-bound stop diagnostics (SSH)"
+      - "Windows SQLite failure diagnostics V2 (not acceptance) (event-bound)"
+      - "Candidate event-bound sqlite-failure diagnostics (SSH)"
+      - "Windows SQLite append controls V2 (not acceptance) (event-bound)"
+      - "Candidate event-bound sqlite-append diagnostics (SSH)"
+      - "Windows Credit diagnostics V2 (not acceptance) (event-bound)"
+      - "Candidate event-bound credit diagnostics (SSH)"
+      - "Event-bound Windows frozen package (dark pilot)"
+      - "Event-bound designer-validation (native checkout)"
+      - "Event-bound Runtime Windows (dark pilot)"
+      - "Event-bound runtime-buildonly (native checkout)"
+      - "Event-bound Windows release source (dark pilot)"
+      - "Event-bound release-source (native checkout)"
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [settle, discover, dispatch]
+        default: settle
+      route:
+        description: Route for explicit dispatch
+        type: string
+      product_ref:
+        description: Protected product branch for explicit dispatch
+        default: main
+        type: string
+permissions: {}
+concurrency:
+  group: emomaster-public-controller
+  queue: max
+jobs:
+  broker:
+    if: >-
+      github.repository_id == '1468905732' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.workflow_ref == 'jsdfhasuh/emo_master_ci/.github/workflows/public-ci-control.yml@refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || github.actor_id == '49879362')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: emo-ci-control
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out the reviewed existing CAS and result-status helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/test
+          ref: b153ffc7035f4aee964afa56a3a5deca4ba9fe29
+          token: ${{ secrets.EMO_CI_TOKEN }}
+          persist-credentials: false
+          path: broker-helpers
+          sparse-checkout: |
+            ci-broker/native
+      - name: Discover and settle without running product or upstream code
+        env:
+          EMO_CI_TOKEN: ${{ secrets.EMO_CI_TOKEN }}
+        run: python3 -I ci-broker/public/controller.py
