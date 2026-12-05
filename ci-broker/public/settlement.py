@@ -85,7 +85,7 @@ def _package(api, claim):
     if listing["total_count"] != 1 or len(artifacts) != 1 or not _id(artifacts[0].get("id")):
         return False
     aid = artifacts[0]["id"]
-    item = api(f"{ACTIONS}/artifacts/{aid}")
+    item = artifacts[0]
     origin = item.get("workflow_run", {})
     return (item.get("id") == aid and item.get("name") == name and item.get("expired") is False
             and _id(item.get("size_in_bytes")) and DIGEST.fullmatch(item.get("digest") or "") is not None

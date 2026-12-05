@@ -33,6 +33,10 @@ from terminal_policy import Generation, Observation
 from trusted_route import Bound
 
 OWNER = 49879362
+PACKAGE_WORKFLOW_REVISIONS = {
+    True: "fa4d9a282ee6170ee7c60579c6777cdb4f51a9b8",
+    False: "9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20",
+}
 WORKFLOW = ".github/workflows/public-ci-control.yml"
 P = f"/repos/{PRODUCT}"
 C = f"/repos/{PUBLIC}"
@@ -160,7 +164,7 @@ def public_claim(entry, worker_id):
     return dict(route=b.route, target_sha=b.execute, worker_id=worker_id, worker_attempt=1,
                 worker_sha=r.worker_sha, worker_tag=r.tag, workflow_id=r.workflow,
                 workflow_path=r.path, dispatch_key=r.identifier(), actor_id=r.actor,
-                event=b.event, packager_sha=b.packager_sha)
+                event=b.event, packager_sha=PACKAGE_WORKFLOW_REVISIONS[r.tag.endswith("-ssh-v1")])
 
 
 def live_origin(api, run, attempt):
