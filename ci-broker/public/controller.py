@@ -41,7 +41,6 @@ PACKAGE_WORKFLOW_REVISIONS = {
     False: "9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20",
 }
 WORKFLOW = ".github/workflows/public-ci-control.yml"
-UNFINISHED = ("web", "capture", "a18", "stop", "sqlite-failure")
 P = f"/repos/{PRODUCT}"
 C = f"/repos/{PUBLIC}"
 S = f"/repos/{PRIVATE}"
@@ -62,6 +61,9 @@ ROUTES = {
     "credit": (".github/workflows/runtime-credit-diagnostics.yml", "dispatch-credit.yml", 432306535),
 }
 PATHS = {item[0]: route for route, item in ROUTES.items()}
+AUTO_ROUTES = ("source", "web", "windows-package")
+MANUAL_ROUTES = {route: (path, workflow_id) for route, (path, _, workflow_id) in ROUTES.items()
+                 if route not in {"display", "release-source"}}
 
 
 def public_since(api, route):
@@ -323,31 +325,8 @@ def main():
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return
-        need(request_batch in {"", "remaining"}, "unsupported prepare input")
-        if request_batch:
-            need(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "do not retry a batch")
-            need(all(public_since(api, route) is None for route in UNFINISHED), "batch requires shadow routes")
-        created = prepare(gh, api)
-        if request_batch:
-            need(created, "batch only starts when first admitting the shared Worker")
-            failures = []
-            routes = [(route, "main") for route in UNFINISHED]
-            if release_origin := payload["inputs"].get("release_origin"):
-                if public_since(api, "release-source") is None:
-                    routes.append(("release-source", release_origin))
-                else:
-                    failures.append("release-source")
-            for route, product_ref in routes:
-                try:
-                    result = gh._request("POST", C + "/actions/workflows/public-ci-control.yml/dispatches", {
-                        "ref": "main", "inputs": {"operation": "dispatch", "route": route, "product_ref": product_ref},
-                        "return_run_details": True,
-                    }, expected=200)
-                    print(f"queued shadow {route}: {ident(result['workflow_run_id'])}", flush=True)
-                except (Refused, KeyError, ValueError, RuntimeError) as exc:
-                    print(f"queue result not confirmed for {route}: {type(exc).__name__}", flush=True)
-                    failures.append(route)
-            need(not failures, "one or more dispatch results not confirmed; inspect runs before retrying")
+        need(not request_batch, "unsupported prepare input")
+        prepare(gh, api)
         return
     store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
     if event == "workflow_run":
@@ -356,15 +335,16 @@ def main():
         need(trigger.get("workflow_id") in allowed and trigger.get("repository", {}).get("id") == IDS[PUBLIC],
              "unrelated upstream completion")
         settle_existing(gh, api, store, journal, wanted=ident(trigger["id"]))
-        return
-    settle_existing(gh, api, store, journal)
+    else:
+        settle_existing(gh, api, store, journal)
     choices = payload.get("inputs", {})
     operation = choices.get("operation") if event == "workflow_dispatch" else "discover"
     if operation == "settle":
         return
     need(operation in {"dispatch", "discover"}, "unknown operation")
-    requested = [choices.get("route")] if operation == "dispatch" else ROUTES
-    need(all(route in ROUTES for route in requested), "unknown route")
+    requested = [choices.get("route")] if operation == "dispatch" else AUTO_ROUTES
+    need(all(route in MANUAL_ROUTES or route == "release-source" for route in requested),
+         "unknown or retired route")
     switched = {route: public_since(api, route) for route in requested}
     if operation == "discover" and not any(switched.values()):
         return
@@ -379,7 +359,8 @@ def main():
         since = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
     catalog = {}
     for route, cutover in switched.items():
-        if operation == "discover" and cutover is None:
+        if (operation == "discover" and cutover is None) or (
+                operation == "dispatch" and route != "release-source"):
             continue
         path = ROUTES[route][0]
         meta = api(P + "/actions/workflows/" + path.split("/")[-1])
@@ -392,7 +373,7 @@ def main():
             requests = [release_validation(api, catalog[route], choices["product_ref"],
                                            owner_id=OWNER, product_id=IDS[PRODUCT])]
         else:
-            requests = [manual(api, catalog, route=route, ref=choices["product_ref"],
+            requests = [manual(api, MANUAL_ROUTES, route=route, ref=choices["product_ref"],
                                run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))]
     else:
         requests = []

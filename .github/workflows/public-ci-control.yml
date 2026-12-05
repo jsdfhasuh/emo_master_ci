@@ -36,10 +36,7 @@ on:
         options: [settle, discover, dispatch, prepare]
         default: settle
       route:
-        description: Route for dispatch; use remaining with prepare to start the unfinished shadow routes
-        type: string
-      release_origin:
-        description: Optional original run/attempt for a no-publish Release Source validation
+        description: Core or on-demand route for dispatch; Display is retired
         type: string
       product_ref:
         description: Protected product branch, or original run/attempt for Release Source
