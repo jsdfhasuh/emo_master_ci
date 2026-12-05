@@ -21,8 +21,9 @@ jobs:
     if: >-
       github.repository_id == '1468905732' &&
       startsWith(github.ref, 'refs/tags/ci-worker-') &&
-      ((github.ref != 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA) ||
-       (github.ref == 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA)) &&
+      ((github.ref == 'refs/tags/ci-worker-public-core-v2' && github.sha == vars.EMO_CI_PUBLIC_CORE_WORKER_SHA) ||
+       (github.ref == 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA) ||
+       (github.ref != 'refs/tags/ci-worker-public-core-v2' && github.ref != 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA)) &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
     runs-on: ubuntu-latest
@@ -50,15 +51,72 @@ jobs:
           RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: source
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
-          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA }}
+          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-core-v2' && vars.EMO_CI_PUBLIC_CORE_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
           PUB_RUN_READ_TOKEN: ${{ github.token }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
         run: |
           exec python3 -I controller/ci-source/bundle/controlled_worker.py admit-ssh
-  source:
+  scope:
+    name: Select source checks
     needs: ingress
+    environment: emo-product-source-readonly
+    permissions: {contents: read}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_full: ${{ steps.select.outputs.run_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+          sparse-checkout: /scripts/native_source_scope.py
+          sparse-checkout-cone-mode: false
+      - name: Check out product selector and original tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.ingress.outputs.execution_sha }}
+          path: product
+          fetch-depth: 2
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/ci_scope.py
+            /tests/test_ci_scope.py
+          sparse-checkout-cone-mode: false
+      - name: Fetch native push base for multi-commit comparison
+        if: fromJSON(inputs.request).source_event == 'push' && fromJSON(inputs.request).scope_before && fromJSON(inputs.request).scope_before != '0000000000000000000000000000000000000000'
+        id: before
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ fromJSON(inputs.request).scope_before }}
+          path: scope-base
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: /scripts/ci_scope.py
+          sparse-checkout-cone-mode: false
+      - name: Run original source selection tests
+        working-directory: product
+        run: python -m unittest discover -s tests -p test_ci_scope.py -v
+      - name: Run original source selector
+        id: select
+        env:
+          WORKER_REQUEST: ${{ inputs.request }}
+          BASE_CHECKOUT: ${{ steps.before.outcome }}
+        run: |
+          python -I controller/scripts/native_source_scope.py select
+      - name: Confirm scope-only result
+        if: steps.select.outputs.run_full == 'false'
+        run: echo 'The original selector did not require full Source checks.'
+  source:
+    needs: [ingress, scope]
+    if: needs.scope.outputs.run_full == 'true'
     environment: emo-product-source-readonly
     permissions:
       contents: read
@@ -121,23 +179,35 @@ jobs:
           retention-days: 7
   summary:
     name: Source shard coverage
-    needs: source
+    needs: [scope, source]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 4
     permissions:
       contents: read
     steps:
+      - name: Verify source selection and shard outcomes
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          FULL: ${{ needs.scope.outputs.run_full }}
+          SHARDS: ${{ needs.source.result }}
+        run: |
+          test "$SCOPE" = success
+          case "$FULL/$SHARDS" in true/success|false/skipped) ;; *) exit 1 ;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: needs.scope.outputs.run_full == 'true'
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci_shard_summary.py
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: needs.scope.outputs.run_full == 'true'
         with:
           pattern: source-shard-${{ github.run_attempt }}-*
           path: shards
       - name: Verify original partition and test coverage on both platforms
+        if: needs.scope.outputs.run_full == 'true'
         run: |
           python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-linux-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-linux-other/ci-shard.json
           python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-windows-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-windows-other/ci-shard.json

@@ -114,7 +114,12 @@ def admit(e, run, *, ssh=False):
         # there is no product-side Action runner or synthetic receipt artifact.
         require(ssh and schema == 2)
         direct = fields - {"artifact_id", "artifact_digest"} | {"source_repository", "source_event"}
-        require(set(obj) == direct | extras.get(route, set()))
+        scope = {"scope_ref", "scope_before"} if route == "source" and tag == "ci-worker-public-core-v2" else set()
+        require(set(obj) == direct | extras.get(route, set()) | scope)
+        if scope:
+            require(isinstance(obj["scope_ref"], str) and len(obj["scope_ref"]) <= 260)
+            require(obj["scope_before"] is None or
+                    (obj["source_event"] == "push" and re.fullmatch(r"[a-f0-9]{40}", obj["scope_before"])))
         require(type(obj["source_repository"]) is int and
                 obj["source_repository"] == (REPO_ID if obj["source_event"] == "workflow_dispatch" else PRODUCT_ID))
         require((obj["source_event"] == "push" and obj["pr"] is None) if route == "release-source"
