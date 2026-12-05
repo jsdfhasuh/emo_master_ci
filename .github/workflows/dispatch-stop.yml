@@ -103,3 +103,7 @@ jobs:
         run: |
           python -I ../controller/scripts/runtime_stop_recipe.py . --bound-source
           exit $LASTEXITCODE
+      - name: Report failed test identifiers
+        if: ${{ failure() && !cancelled() }}
+        shell: pwsh
+        run: python -I ../controller/scripts/report_native_diagnostic.py "$env:RUNNER_TEMP/stop-v2/scratch/observed-phases.jsonl"

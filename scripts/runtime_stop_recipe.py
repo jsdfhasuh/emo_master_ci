@@ -102,6 +102,8 @@ def main():
                     p.kill()
                 p.wait(timeout=15);rc=124
         row.update(state="finished",rc=rc,end=time.time());save()
+        if rc != 0:
+            print(f"stop stage={i} exit={rc}", flush=True)
     if any(stage.get("rc")!=0 for stage in receipt["stages"]):
         return 1
     if not (scratch/"observed-junit.xml").is_file():
@@ -110,6 +112,7 @@ def main():
 
 if __name__=="__main__":
     try: code=main()
-    except Exception: code=1
+    except Exception as exc:
+        print(f"stop setup_or_stage_error={type(exc).__name__}", flush=True)
+        code=1
     sys.exit(code)
-

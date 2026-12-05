@@ -13,6 +13,8 @@ on:
     paths:
       - .github/workflows/cutover-worker-contract.yml
       - ci-source/bundle/**
+      - .github/workflows/dispatch-*.yml
+      - ci-broker/public/**
 permissions:
   contents: read
 jobs:

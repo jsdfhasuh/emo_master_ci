@@ -131,6 +131,8 @@ jobs:
               record()
               checkpoints[name] = run(args, f"sqlite-failure-{name}.log", seconds, extra)
               record()
+              if checkpoints[name]:
+                  print(f"sqlite_failure stage={name} exit={checkpoints[name]}", flush=True)
               return checkpoints[name]
           try:
               head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
@@ -154,8 +156,12 @@ jobs:
                   c = phase("control-validation", ["-c", CTL], 30)
                   rc = p or v or d or c
               status = "success" if rc==0 else "expired" if rc==124 else "failure"
-          except Exception:
-              pass
+          except Exception as exc:
+              print(f"sqlite_failure stage={stage} error={type(exc).__name__}", flush=True)
           record()
           print("sqlite_failure=" + status)
           sys.exit(status != "success")
+      - name: Report failed test identifiers
+        if: ${{ failure() && !cancelled() }}
+        shell: pwsh
+        run: python -I ../controller/scripts/report_native_diagnostic.py "$env:RUNNER_TEMP/sqlite-failure-phases.jsonl"

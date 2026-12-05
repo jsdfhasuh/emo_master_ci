@@ -28,7 +28,7 @@ from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
 from product_queue import clear, locators, marker, signal
-from route_contexts import SUFFIX, context_for
+from route_contexts import SUFFIX, context_for, matches
 from settlement import assess
 from terminal_policy import Generation, Observation
 from trusted_route import Bound
@@ -59,6 +59,20 @@ ROUTES = {
     "credit": (".github/workflows/runtime-credit-diagnostics.yml", "dispatch-credit.yml", 432306535),
 }
 PATHS = {item[0]: route for route, item in ROUTES.items()}
+
+
+def public_since(api, route):
+    name = "EMO_CI_EXECUTOR_" + SUFFIX[route].upper().replace("-", "_")
+    try:
+        row = api(P + "/actions/variables/" + name)
+    except Rejected as exc:
+        if str(exc) == "read HTTP 404":
+            return None
+        raise
+    need(row["name"] == name, "executor variable mismatch")
+    if row["value"] != "public":
+        return None
+    return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def canonical(value):
@@ -108,7 +122,7 @@ class Admissions(JournalStore):
                                     "execution", "pr", "source_event"))
              and b.check == b.execute and b.worker_sha == r.worker_sha
              and b.worker_ref == "refs/tags/" + r.tag and b.worker_workflow == r.workflow
-             and b.contexts == (context_for(b.route, public=False),), "unbound admission")
+             and len(b.contexts) == 1 and matches(b.route, b.contexts[0]), "unbound admission")
         data = {"version": 1, "digest": r.identifier(), "value": asdict(entry)}
         return (canonical(data) + "\n").encode("ascii")
 
@@ -154,7 +168,7 @@ def preflight(gh):
     need(api(C + "/branches/main")["protected"] is True, "public main not protected")
     ledger = api(S + "/branches/" + LEDGER)
     need(ledger["protected"] is True, "existing ledger not protected")
-    gh._contexts = frozenset(context_for(route, public=False) for route in ROUTES)
+    gh._contexts = frozenset(context_for(route, public=public) for route in ROUTES for public in (False, True))
     gh._writer_id = OWNER
     gh._authorized = True
     return api
@@ -213,8 +227,9 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
                 if report["state"] not in ("success", "failure"):
                     print(f"existing origin={origin}/{attempt}: waiting or unverifiable")
                     continue
-                if b.contexts != (context_for(route, public=False),):
-                    continue  # No production status mutation during shadow acceptance.
+                if not (len(b.contexts) == 1 and matches(route, b.contexts[0]) and
+                        (isinstance(request, DirectRequest) or b.contexts == (context_for(route, public=False),))):
+                    continue  # Historical schema-1 admissions never gain formal write permission.
                 generation = Generation(key, b.check, b.execute, b.contexts[0], 1, worker, 1)
                 gkey = bind_key(generation)
                 ledger = Ledger(store)
@@ -235,7 +250,7 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
             print(f"existing origin={origin}/{attempt}: kept ({type(exc).__name__})")
 
 
-def dispatch_direct(gh, api, store, journal, item):
+def dispatch_direct(gh, api, store, journal, item, *, public):
     route = item["route"]
     tag = "ci-worker-public-control-v1"
     # Deployment supplies one reviewed immutable ref. Missing admission fails
@@ -267,7 +282,7 @@ def dispatch_direct(gh, api, store, journal, item):
               merge=item["target_sha"] if event == "pull_request" else None, pr=item["pr_number"],
               check=item["target_sha"], execute=item["target_sha"], worker_repository=IDS[PUBLIC],
               worker_workflow=workflow_id, worker_sha=pin, worker_ref="refs/tags/" + tag,
-              contexts=(context_for(route, public=False),),
+              contexts=(context_for(route, public=public),),
               inputs=tuple(sorted(opts.items())) if route == "runtime-windows" else (),
               packager_sha=item["packager_sha"])
     slot = IDS[PRODUCT], origin, attempt, route
@@ -301,31 +316,48 @@ def main():
         settle_existing(gh, api, store, journal, wanted=ident(trigger["id"]))
         return
     settle_existing(gh, api, store, journal)
-    # Deployment remains shadow and settlement-capable without enabling discovery.
-    # GitHub stores the initial scan time to avoid backfilling old private workloads.
-    try:
-        since = api(C + "/actions/variables/EMO_CI_PUBLIC_CONTROL_SINCE")["value"]
-    except Rejected as exc:
-        if str(exc) == "read HTTP 404":
-            return
-        raise
-    datetime.fromisoformat(since.replace("Z", "+00:00")).astimezone(timezone.utc)
     choices = payload.get("inputs", {})
-    if event == "workflow_dispatch" and choices.get("operation") == "settle":
+    operation = choices.get("operation") if event == "workflow_dispatch" else "discover"
+    if operation == "settle":
         return
+    need(operation in {"dispatch", "discover"}, "unknown operation")
+    requested = [choices.get("route")] if operation == "dispatch" else ROUTES
+    need(all(route in ROUTES for route in requested), "unknown route")
+    switched = {route: public_since(api, route) for route in requested}
+    if operation == "discover" and not any(switched.values()):
+        return
+    since = None
+    if operation == "discover":
+        try:
+            value = api(C + "/actions/variables/EMO_CI_PUBLIC_CONTROL_SINCE")["value"]
+        except Rejected as exc:
+            if str(exc) == "read HTTP 404":
+                return
+            raise
+        since = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
     catalog = {}
-    for route, (path, _, _) in ROUTES.items():
+    for route, cutover in switched.items():
+        if operation == "discover" and cutover is None:
+            continue
+        path = ROUTES[route][0]
         meta = api(P + "/actions/workflows/" + path.split("/")[-1])
         need(meta["path"] == path, "product workflow path changed")
         catalog[route] = ident(meta["id"]), path
-    if event == "workflow_dispatch" and choices.get("operation") == "dispatch":
+    if operation == "dispatch":
         requests = [manual(api, catalog, route=choices["route"], ref=choices["product_ref"],
                            run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))]
     else:
-        requests = discover(api, catalog, created_since=since, actors=("jsdfhasuh",))
+        requests = []
+        for route, workflow in catalog.items():
+            lower = max(since, switched[route]).isoformat().replace("+00:00", "Z")
+            requests.extend(discover(api, {route: workflow}, created_since=lower, actors=("jsdfhasuh",)))
     for item in requests:
         try:
-            dispatch_direct(gh, api, store, journal, item)
+            route = item["route"]
+            current = public_since(api, route)
+            if current != switched[route]:
+                continue  # Changed during scan: no new dispatch.
+            dispatch_direct(gh, api, store, journal, item, public=current is not None)
         except (Refused, KeyError, ValueError, RuntimeError) as exc:
             print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: kept ({type(exc).__name__})")
 
