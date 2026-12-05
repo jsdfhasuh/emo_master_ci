@@ -1,6 +1,11 @@
 name: Windows Qt and SQLite focus (diagnostic only)
 on:
   workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact protected product main commit to verify
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -8,18 +13,14 @@ jobs:
     if: >-
       github.repository_id == '1468905732' &&
       github.actor_id == '49879362' &&
-      github.ref == 'refs/tags/ci-worker-qt-focus-v1' &&
+      github.ref == 'refs/tags/ci-worker-qt-focus-v2' &&
       github.ref_protected && github.run_attempt == '1'
     runs-on: windows-latest
     timeout-minutes: 25
     environment: emo-product-source-readonly
-    strategy:
-      fail-fast: false
-      matrix:
-        qt: [offscreen, windows]
     env:
-      SOURCE_SHA: 42dfd497cd38049fc2bbdfcffad87c47f05473db
-      QT_QPA_PLATFORM: ${{ matrix.qt }}
+      SOURCE_SHA: ${{ inputs.target_sha }}
+      QT_QPA_PLATFORM: offscreen
     defaults:
       run:
         working-directory: product
@@ -34,7 +35,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jsdfhasuh/emo_master
-          ref: ${{ env.SOURCE_SHA }}
+          ref: refs/heads/main
           path: product
           ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
           ssh-strict: true
@@ -42,10 +43,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.10.11"
-      - name: Set the same display resolution for both lanes
+      - name: Match the display resolution from the first focus run
         shell: powershell
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
-      - name: Verify checkout, install dependencies and diagnose five exact tests
+      - name: Verify checkout, install dependencies and verify repaired cases and the relative-path guard
         shell: pwsh
         run: |
           python -I ../controller/scripts/ci_cutover/run_windows_product_focus.py

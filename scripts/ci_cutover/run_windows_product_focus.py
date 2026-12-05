@@ -10,8 +10,7 @@ NODES = (
     "tests/designer/test_runtime_event_refresh.py::testBurstRetainsEveryEventAndRendersLatestOnce",
     "tests/designer/test_runtime_event_refresh.py::testContinuousEventsDoNotPostponeRefreshOrQtHeartbeat",
     "tests/sqlite_writer/test_user_path.py::testCompleteSqliteDesignerPath",
-    "tests/runtime/presentation/test_scalar.py::testRealRepeatedSubflowsAndLoopInvocations",
-    "tests/runtime/test_operator_icon_assets.py::testAssetAndCatalogRoundtrip",
+    "tests/sqlite_writer/test_user_path.py::testRelativeSqliteInspectionUsesPublishedRuntimeDirectory",
 )
 
 
@@ -65,9 +64,8 @@ def run_tests():
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--child":
         return run_tests()
-    expected = os.environ["SOURCE_SHA"]
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if actual != expected:
+    if actual != os.environ["SOURCE_SHA"] or not re.fullmatch(r"[0-9a-f]{40}", actual):
         print("focus source_pin_mismatch")
         return 1
     print(f"focus qt={os.environ['QT_QPA_PLATFORM']} source={actual}", flush=True)
