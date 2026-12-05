@@ -1,4 +1,5 @@
 """Seal four independently bounded suites of actual synthetic Credit PNG bytes."""
+from contextlib import contextmanager
 from hashlib import sha256
 import io
 import json
@@ -62,22 +63,28 @@ class CheckedReader:
         return b
 
 
+@contextmanager
+def open_png(path, row):
+    original = path.lstat()
+    require(stat.S_ISREG(original.st_mode) and not getattr(original, "st_file_attributes", 0) & 0x400)
+    with path.open("rb") as f:
+        current = os.fstat(f.fileno())
+        require(os.path.samestat(current, original) and current.st_size == row["size"] and f.read(8) == PNG)
+        f.seek(0)
+        reader = CheckedReader(f)
+        yield reader
+        require(reader.count == row["size"] and reader.sha.hexdigest() == row["sha256"])
+
+
 def seal_arm(process,plan_rows,identity):
     manifest={**identity,"files":[]}
     with process.stdin as pipe, tarfile.open(fileobj=pipe,mode="w|") as tar:
         for ordinal,path,row in plan_rows:
             size=row["size"]
-            original=path.lstat()
-            require(stat.S_ISREG(original.st_mode) and not getattr(original,"st_file_attributes",0)&0x400)
-            with path.open("rb") as f:
-                current=os.fstat(f.fileno())
-                require(os.path.samestat(current,original) and current.st_size==size and f.read(8)==PNG)
-                f.seek(0)
+            with open_png(path, row) as reader:
                 member=tarfile.TarInfo(f"{ordinal:03d}.png")
                 member.size=size;member.mode=0o600
-                reader=CheckedReader(f)
                 tar.addfile(member,reader)
-                require(reader.count==size and reader.sha.hexdigest()==row["sha256"])
                 manifest["files"].append(dict(name=member.name,ordinal=ordinal,**row))
         raw=json.dumps(manifest,sort_keys=True,separators=(",",":")).encode("ascii")
         require(len(raw)<=64*1024)
@@ -95,12 +102,21 @@ def main():
     require(attempt=="1" and status["run"]==run and status["attempt"]==attempt
             and status["product"]==env["SOURCE_SHA"] and status["controller"]==env["GITHUB_WORKFLOW_SHA"]
             and [s.get("rc") for s in status["stages"]]==[0,0,0,0])
-    recipient=env["RECIPIENT"]
-    require(re.fullmatch(r"age1[023456789ac-hj-np-z]{58}",recipient) and sha256(recipient.encode("ascii")).hexdigest()==V2)
     bytes_root=runner/"scratch"/"credit-bytes"
     raw_root=runner/"scratch"/f"export-credit-{run}-{attempt}"
     arms=[plan(bytes_root/name,raw_root/name) for name in ARMS]
     require(sum(row["size"] for a in arms for _,_,row in a)<=384*CAP)
+    if sys.argv[1:] == ["--verify-only"]:
+        for rows in arms:
+            for _, path, row in rows:
+                with open_png(path, row) as reader:
+                    while reader.read(1024 * 1024):
+                        pass
+        print("credit_actual_pngs=384; groups=4; per_group=96; sha256=verified")
+        return
+    require(not sys.argv[1:])
+    recipient=env["RECIPIENT"]
+    require(re.fullmatch(r"age1[023456789ac-hj-np-z]{58}",recipient) and sha256(recipient.encode("ascii")).hexdigest()==V2)
     outputs=[]
     try:
         for number,rows in enumerate(arms):

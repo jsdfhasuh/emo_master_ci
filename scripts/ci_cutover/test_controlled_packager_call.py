@@ -1,4 +1,4 @@
-"""Keep approved reusable BuildOnly callers pinned and credential-free."""
+"""Keep approved reusable BuildOnly callers pinned; pass only the named read-only key to the called protected Environment."""
 from pathlib import Path
 import unittest
 
@@ -7,7 +7,7 @@ WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 CALL = (
     "uses: jsdfhasuh/python_build_scripts/.github/workflows/"
     "windows-package-mainline-v2.yml"
-    "@a167ebbfafbf804b77a98c868610483de3428b4e"
+    "@83a92c270d7c613809097d354f37feba2a57ae4b"
 )
 
 
@@ -19,14 +19,14 @@ class ControlledPackagerCall(unittest.TestCase):
                 _, found, caller = workflow.partition("\n  windows:\n")
                 self.assertTrue(found, "missing reusable caller")
                 self.assertEqual(caller.strip().splitlines(), [
-                    "needs: admit",
+                    "needs: ingress",
                     "    " + CALL,
                     "    permissions:",
                     "      contents: read",
-                    "      issues: read",
+                    "    secrets:",
+                    "      EMO_PRODUCT_SOURCE_DEPLOY_KEY: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}",
                     "    with:",
-                    "      controlled_delivery: ${{ inputs.source_delivery }}",
-                    "      product_sha: ${{ needs.admit.outputs.execution_sha }}",
+                    "      product_sha: ${{ needs.ingress.outputs.execution_sha }}",
                     f"      {target}_only: true",
                     "      recipient: ${{ vars.CI_EVIDENCE_RECIPIENT_V2 }}",
                 ])
