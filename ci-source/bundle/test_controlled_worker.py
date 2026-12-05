@@ -47,6 +47,26 @@ class Binding(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.admit({**e, "SOURCE_DELIVERY": "", "RECEIPT_KEY": "f"*64}, run, ssh=True)
 
+    def test_native_display_rejects_delivery_other_routes_and_pr(self):
+        e, run = self.sample("display")
+        with self.assertRaises(ValueError):
+            worker.admit(e, run, ssh=True)
+        e["SOURCE_DELIVERY"] = ""
+        self.assertEqual(worker.admit(e, run, ssh=True), "2"*40)
+        wire = json.loads(e["WORKER_REQUEST"])
+        wire.update(pr=73, base="5"*40)
+        e["WORKER_REQUEST"] = canonical(wire)
+        e["RECEIPT_KEY"] = hashlib.sha256(canonical([
+            run["workflow_id"], run["path"], run["head_branch"], run["head_sha"],
+            run["actor"]["id"], e["WORKER_REQUEST"],
+        ]).encode()).hexdigest()
+        run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
+        with self.assertRaises(ValueError):
+            worker.admit(e, run, ssh=True)
+        web, run = self.sample("web")
+        with self.assertRaises(ValueError):
+            worker.admit({**web, "SOURCE_DELIVERY": ""}, run, ssh=True)
+
     def test_reject_ambiguous_or_wrong(self):
         e,r=self.sample()
         for field in ("GITHUB_REF","RECEIPT_KEY","PINNED_WORKER_SHA","WORKER_ROUTE","BROKER_ACTOR_ID","SOURCE_DELIVERY"):
