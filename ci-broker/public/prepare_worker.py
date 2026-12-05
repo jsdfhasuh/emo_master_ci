@@ -7,6 +7,9 @@ from owner_preflight import exact_rules
 TAG = "ci-worker-public-control-v1"
 RULE = "emo-ci-public-control-worker-v1"
 VARIABLE = "EMO_CI_PUBLIC_CONTROL_WORKER_SHA"
+CORE_TAG = "ci-worker-public-core-v2"
+CORE_RULE = "emo-ci-public-core-worker-v2"
+CORE_VARIABLE = "EMO_CI_PUBLIC_CORE_WORKER_SHA"
 ENV = "emo-product-source-readonly"
 C = "/repos/" + PUBLIC
 
@@ -20,7 +23,7 @@ def _optional(get, path):
         return None
 
 
-def prepare(gh, get, *, focus=False):
+def prepare(gh, get, *, focus=False, core=False):
     """Called only after controller.preflight, for owner workflow_dispatch on protected main."""
     need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "manual prepare only")
     need(os.environ["GITHUB_ACTOR_ID"] == "49879362"
@@ -29,11 +32,12 @@ def prepare(gh, get, *, focus=False):
     pin = sha(os.environ["GITHUB_SHA"])
     main = get(C + "/branches/main")
     need(main["protected"] is True and main["commit"]["sha"] == pin, "prepare only current protected main")
-    tag_name = "ci-worker-qt-focus-v3" if focus else TAG
-    rule_name = "emo-ci-windows-qt-focus-v3" if focus else RULE
+    tag_name = "ci-worker-qt-focus-v3" if focus else CORE_TAG if core else TAG
+    rule_name = "emo-ci-windows-qt-focus-v3" if focus else CORE_RULE if core else RULE
+    variable = CORE_VARIABLE if core else VARIABLE
     ref = "refs/tags/" + tag_name
     ref_url = C + "/git/ref/tags/" + tag_name
-    variable_url = C + "/actions/variables/" + VARIABLE
+    variable_url = C + "/actions/variables/" + variable
     env_url = C + "/environments/" + ENV
     policy_url = env_url + "/deployment-branch-policies"
     need(get(env_url)["deployment_branch_policy"] == {
@@ -41,7 +45,7 @@ def prepare(gh, get, *, focus=False):
     tag = _optional(get, ref_url)
     var = None if focus else _optional(get, variable_url)
     need(tag is None or (tag["object"]["sha"] == pin and tag["object"]["type"] == "commit"), "existing tag differs")
-    need(var is None or (var["name"] == VARIABLE and var["value"] == pin), "existing Worker SHA differs")
+    need(var is None or (var["name"] == variable and var["value"] == pin), "existing Worker SHA differs")
     rules = get(C + "/rulesets?includes_parents=true&per_page=100")
     need(isinstance(rules, list) and len(rules) < 100, "incomplete ruleset inventory")
     existing = [r for r in rules if r["name"] == rule_name]
@@ -74,7 +78,7 @@ def prepare(gh, get, *, focus=False):
         return not was_admitted
     if var is None:
         print("prepare: set Worker SHA", flush=True)
-        gh._request("POST", C + "/actions/variables", {"name": VARIABLE, "value": pin}, expected=201)
+        gh._request("POST", C + "/actions/variables", {"name": variable, "value": pin}, expected=201)
     need(get(variable_url)["value"] == pin, "Worker SHA readback differs")
-    print(f"public Worker prepared: {TAG} {pin}; no product changes")
+    print(f"public Worker prepared: {tag_name} {pin}; no product changes")
     return var is None

@@ -36,7 +36,7 @@ on:
         options: [settle, discover, dispatch, prepare]
         default: settle
       route:
-        description: Core or on-demand route for dispatch; Display is retired
+        description: Core/on-demand route for dispatch; core-v2 for prepare
         type: string
       product_ref:
         description: Protected product branch, or original run/attempt for Release Source

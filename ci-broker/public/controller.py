@@ -1,6 +1,6 @@
 """Control-only GitHub Actions job. Never check out or invoke the product."""
 import ast
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -12,6 +12,7 @@ from time import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 HELPERS = HERE.parents[1] / "broker-helpers" / "ci-broker" / "native"
 sys.path.insert(0, str(HELPERS))
 sys.path.insert(0, str(HELPERS / "core"))
@@ -27,9 +28,10 @@ from github_broker_transport import (
 from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
-from prepare_worker import prepare
+from prepare_worker import CORE_TAG, CORE_VARIABLE, TAG, VARIABLE, prepare
 from release_event import release_validation
 from product_queue import clear, locators, marker, signal
+from native_source_scope import push_before
 from route_contexts import SUFFIX, context_for, matches
 from settlement import assess
 from terminal_policy import Generation, Observation
@@ -41,6 +43,7 @@ PACKAGE_WORKFLOW_REVISIONS = {
     False: "9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20",
 }
 WORKFLOW = ".github/workflows/public-ci-control.yml"
+SOURCE_TITLE_BLOB = "bc82a86886d12ff58af01435f755170f4882cd3f"
 P = f"/repos/{PRODUCT}"
 C = f"/repos/{PUBLIC}"
 S = f"/repos/{PRIVATE}"
@@ -103,7 +106,8 @@ class DirectRequest(ApprovedRequest):
              "unapproved route or repository")
         pathinfo = ROUTES[obj["route"]]
         need(self.workflow == pathinfo[2] and self.path == ".github/workflows/" + pathinfo[1]
-             and self.actor == OWNER and self.tag == "ci-worker-public-control-v1", "unapproved runner")
+             and self.actor == OWNER and (self.tag == TAG or (self.tag == CORE_TAG and obj["route"] in {"source", "web"})),
+             "unapproved runner")
         sha(self.worker_sha)
         sha(obj["head"])
         sha(obj["execution"])
@@ -125,7 +129,9 @@ class Admissions(JournalStore):
              and (b.run, b.attempt, b.route, b.head, b.base, b.execute, b.pr, b.event) ==
              tuple(obj[k] for k in ("source_run", "source_attempt", "route", "head", "base",
                                     "execution", "pr", "source_event"))
-             and b.check == b.execute and b.worker_sha == r.worker_sha
+             and (b.check == b.execute or (b.route == "windows-package"
+                  and b.event == "pull_request" and b.check == b.merge and b.execute == b.head))
+             and b.worker_sha == r.worker_sha
              and b.worker_ref == "refs/tags/" + r.tag and b.worker_workflow == r.workflow
              and len(b.contexts) == 1 and matches(b.route, b.contexts[0]), "unbound admission")
         data = {"version": 1, "digest": r.identifier(), "value": asdict(entry)}
@@ -257,10 +263,27 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
 
 def dispatch_direct(gh, api, store, journal, item, *, public):
     route = item["route"]
-    tag = "ci-worker-public-control-v1"
+    origin = item["product_origin_id"]
+    attempt = item["product_origin_attempt"]
+    slot = IDS[PRODUCT], origin, attempt, route
+    rev, old = journal.read(slot)
+    if old is not None:
+        tag = old.request.tag
+    elif route in {"source", "web"}:
+        try:
+            api(C + "/actions/variables/" + CORE_VARIABLE)
+        except Rejected as exc:
+            if str(exc) != "read HTTP 404":
+                raise
+            tag = TAG
+        else:
+            tag = CORE_TAG
+    else:
+        tag = TAG
+    variable = CORE_VARIABLE if tag == CORE_TAG else VARIABLE
     # Deployment supplies one reviewed immutable ref. Missing admission fails
     # before the ledger or product is touched.
-    pin = sha(api(C + "/actions/variables/EMO_CI_PUBLIC_CONTROL_WORKER_SHA")["value"])
+    pin = sha(api(C + "/actions/variables/" + variable)["value"])
     exact_rules(api, PUBLIC, "tag", "refs/tags/" + tag, {"update", "deletion"})
     need(gh.worker_tag(tag) == pin, "reviewed native Worker not admitted")
     source_policy = api(C + "/environments/emo-product-source-readonly/deployment-branch-policies")
@@ -269,30 +292,47 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
     _, filename, workflow_id = ROUTES[route]
     path = ".github/workflows/" + filename
     gh.read_workflow(workflow_id, path)
-    origin = item["product_origin_id"]
-    attempt = item["product_origin_attempt"]
     event = item["event"]
+    target = item["target_sha"]
+    designer_pr = route == "windows-package" and event == "pull_request"
+    execution = item["head_sha"] if designer_pr else target
     opts = {}
+    if route == "source" and tag == CORE_TAG:
+        before = None
+        if old is not None:
+            before = json.loads(old.request.wire).get("scope_before")
+        elif event == "push" and item["ref"] in ("refs/heads/main", "refs/heads/agent/runtime-workflow-architecture-v1"):
+            try:
+                row = api(P + "/contents/.github/workflows/ci.yml?ref=" + sha(target))
+            except Rejected as exc:
+                if str(exc) != "read HTTP 404":
+                    raise
+            else:
+                run = api(f"{P}/actions/runs/{origin}/attempts/{attempt}")
+                before = push_before(run, reviewed_title_contract=row.get("sha") == SOURCE_TITLE_BLOB)
+        opts = {"scope_ref": item["ref"], "scope_before": before}
     if route == "runtime-windows":
         opts = {"source_ref": item["target_sha"], "packager_ref": item["packager_sha"]}
     if route == "release-source":
         opts = {"release_ref": item["ref"]}
     wire = canonical(dict(schema=2, source_repository=IDS[PUBLIC if event == "workflow_dispatch" else PRODUCT],
                           source_run=origin, source_attempt=attempt, source_event=event,
-                          head=item["head_sha"], base=item["base_sha"], execution=item["target_sha"],
+                          head=item["head_sha"], base=item["base_sha"], execution=execution,
                           pr=item["pr_number"], route=route, **opts))
     req = DirectRequest(workflow_id, path, tag, pin, OWNER, wire)
     b = Bound(route=route, run=origin, attempt=attempt, event=event, ref=item["ref"],
               head=item["head_sha"], base=item["base_sha"],
               merge=item["target_sha"] if event == "pull_request" else None, pr=item["pr_number"],
-              check=item["target_sha"], execute=item["target_sha"], worker_repository=IDS[PUBLIC],
+              check=target, execute=execution, worker_repository=IDS[PUBLIC],
               worker_workflow=workflow_id, worker_sha=pin, worker_ref="refs/tags/" + tag,
               contexts=(context_for(route, public=public),),
               inputs=tuple(sorted(opts.items())) if route == "runtime-windows" else (),
               packager_sha=item["packager_sha"])
-    slot = IDS[PRODUCT], origin, attempt, route
-    rev, old = journal.read(slot)
     if old is not None:
+        # Keep already-admitted Designer PRs bound to their original request.
+        if designer_pr and old.bound.execute == target:
+            legacy_wire = canonical(dict(json.loads(req.wire), execution=target))
+            req, b = replace(req, wire=legacy_wire), replace(b, execute=target)
         need(old.request == req and old.bound == b, "event already bound to another version")
     else:
         started = int(time())
@@ -325,8 +365,8 @@ def main():
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return
-        need(not request_batch, "unsupported prepare input")
-        prepare(gh, api)
+        need(request_batch in ("", "core-v2"), "unsupported prepare input")
+        prepare(gh, api, core=request_batch == "core-v2")
         return
     store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
     if event == "workflow_run":
@@ -347,6 +387,7 @@ def main():
          "unknown or retired route")
     switched = {route: public_since(api, route) for route in requested}
     if operation == "discover" and not any(switched.values()):
+        print("discovery skipped: no formally enabled routes")
         return
     since = None
     if operation == "discover":
@@ -396,3 +437,4 @@ if __name__ == "__main__":
         main()
     except (Refused, KeyError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"public_ci_control=refused ({type(exc).__name__})") from None
+

@@ -113,6 +113,10 @@ def assess(api, claim):
             or (package and not SHA.fullmatch(claim["packager_sha"]))):
         raise ValueError("invalid settlement claim")
     expected = expected_jobs(route, event)
+    scoped = route == "source" and claim["worker_tag"] == "ci-worker-public-core-v2"
+    if scoped:
+        expected["Select source checks"] = ("Run original source selector",)
+        expected["Source shard coverage"] += ("Verify source selection and shard outcomes",)
 
     def result(state, reason):
         return {"state": state, "reason": reason, "run_id": rid, "attempt": attempt}
@@ -130,13 +134,33 @@ def assess(api, claim):
 
     response = api(f"{ACTIONS}/runs/{rid}/attempts/{attempt}/jobs?per_page=100")
     rows = response["jobs"]
-    if response["total_count"] != len(rows) or len(rows) != len(expected):
+    if response["total_count"] != len(rows) or (not scoped and len(rows) != len(expected)):
         return result("pending", "worker_jobs_unconfirmed")
     if any(not _id(job.get("id")) or job.get("run_id") != rid or job.get("run_attempt") != attempt
            or job.get("head_sha") != claim["worker_sha"] or job.get("status") != "completed" for job in rows):
         return result("pending", "worker_jobs_unconfirmed")
     jobs = {job["name"]: job for job in rows}
-    if len({job["id"] for job in rows}) != len(rows) or set(jobs) != set(expected):
+    if len({job["id"] for job in rows}) != len(rows) or len(jobs) != len(rows):
+        return result("failure", "worker_job_set_mismatch")
+    if scoped:
+        selector = jobs.get("Select source checks", {})
+        scope_only = [step for step in selector.get("steps", [])
+                      if step.get("name") == "Confirm scope-only result"]
+        if len(scope_only) != 1:
+            return result("failure", "worker_scope_step_mismatch")
+        if scope_only[0].get("conclusion") == "success":
+            base_jobs = {"ingress", "Select source checks", "Source shard coverage"}
+            skipped = set(jobs) - base_jobs
+            if not (skipped == {"source"} or skipped == set(expected) - base_jobs) or any(
+                    jobs[name].get("conclusion") != "skipped" for name in skipped):
+                return result("failure", "worker_scope_shards_mismatch")
+            expected = {name: expected[name] for name in base_jobs}
+            expected["Select source checks"] += ("Confirm scope-only result",)
+            expected["Source shard coverage"] = ("Verify source selection and shard outcomes",)
+            jobs = {name: job for name, job in jobs.items() if name in base_jobs}
+        elif scope_only[0].get("conclusion") != "skipped":
+            return result("failure", "worker_scope_step_not_successful")
+    if set(jobs) != set(expected):
         return result("failure", "worker_job_set_mismatch")
     for name, steps in expected.items():
         job = jobs[name]
