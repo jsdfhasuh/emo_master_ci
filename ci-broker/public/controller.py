@@ -1,6 +1,6 @@
 """Control-only GitHub Actions job. Never check out or invoke the product."""
 import ast
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -41,7 +41,6 @@ PACKAGE_WORKFLOW_REVISIONS = {
     False: "9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20",
 }
 WORKFLOW = ".github/workflows/public-ci-control.yml"
-WEB_RETRY_CONTEXT = "emo-ci-shadow/web-ssh-retry"
 UNFINISHED = ("web", "capture", "a18", "stop", "sqlite-failure")
 P = f"/repos/{PRODUCT}"
 C = f"/repos/{PUBLIC}"
@@ -172,7 +171,7 @@ def preflight(gh):
     need(api(C + "/branches/main")["protected"] is True, "public main not protected")
     ledger = api(S + "/branches/" + LEDGER)
     need(ledger["protected"] is True, "existing ledger not protected")
-    gh._contexts = frozenset(context_for(route, public=public) for route in ROUTES for public in (False, True)) | {WEB_RETRY_CONTEXT}
+    gh._contexts = frozenset(context_for(route, public=public) for route in ROUTES for public in (False, True))
     gh._writer_id = OWNER
     gh._authorized = True
     return api
@@ -198,22 +197,6 @@ def live_origin(api, run, attempt):
         if repo == C and row["path"] != WORKFLOW:
             return None
         return row
-    return None
-
-
-def web_retry_context(writer, previous, current, origin, request, report):
-    """Record one reviewed native Web rerun without replacing the prior failure."""
-    if (origin == 47506843601 and current.worker_run == 47506932470
-            and current.check_sha == current.execution_sha == "42dfd497cd38049fc2bbdfcffad87c47f05473db"
-            and current.context == context_for("web", public=False)
-            and isinstance(request, DirectRequest)
-            and request.worker_sha == "3d05fe0ab658a9bf20a4d3602619281c31acc661"
-            and report["state"] == "success"
-            and previous.phase == "sealed" and previous.owner is None
-            and previous.generation.worker_run == 47482619898
-            and previous.decision and previous.decision[0] == "failure"
-            and writer.read(previous.generation, previous.decision) == "exact"):
-        return WEB_RETRY_CONTEXT
     return None
 
 
@@ -257,16 +240,7 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
                 if old is None:
                     ledger.install(generation)
                 elif old.generation != generation:
-                    context = web_retry_context(StatusWriter(gh, origin), old, generation, origin, request, report)
-                    if context is None:
-                        continue  # Never replace another generation in a migration sweep.
-                    generation = replace(generation, context=context)
-                    gkey = bind_key(generation)
-                    _, recovered = store.read(gkey)
-                    if recovered is None:
-                        ledger.install(generation)
-                    elif recovered.generation != generation:
-                        continue
+                    continue  # Never replace another generation in a migration sweep.
                 result = tick(ledger, StatusWriter(gh, origin), gkey, generation,
                               Observation(generation, report["state"], report["state"], native_jobs=True),
                               now=int(time()), deadline=entry.deadline)
@@ -340,9 +314,12 @@ def main():
         request_batch = payload["inputs"].get("route", "")
         if request_batch == "qt-focus":
             need(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "do not retry a focus dispatch")
+            product_main = api(P + "/branches/main")
+            need(product_main["protected"] is True, "product main not protected")
+            target = sha(product_main["commit"]["sha"])
             if prepare(gh, api, focus=True):
                 result = gh._request("POST", C + "/actions/workflows/capture-v2-focused.yml/dispatches", {
-                    "ref": "ci-worker-qt-focus-v1", "inputs": {}, "return_run_details": True,
+                    "ref": "ci-worker-qt-focus-v2", "inputs": {"target_sha": target}, "return_run_details": True,
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return

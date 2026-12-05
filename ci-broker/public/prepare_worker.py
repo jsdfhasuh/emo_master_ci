@@ -29,8 +29,8 @@ def prepare(gh, get, *, focus=False):
     pin = sha(os.environ["GITHUB_SHA"])
     main = get(C + "/branches/main")
     need(main["protected"] is True and main["commit"]["sha"] == pin, "prepare only current protected main")
-    tag_name = "ci-worker-qt-focus-v1" if focus else TAG
-    rule_name = "emo-ci-windows-qt-focus-v1" if focus else RULE
+    tag_name = "ci-worker-qt-focus-v2" if focus else TAG
+    rule_name = "emo-ci-windows-qt-focus-v2" if focus else RULE
     ref = "refs/tags/" + tag_name
     ref_url = C + "/git/ref/tags/" + tag_name
     variable_url = C + "/actions/variables/" + VARIABLE
