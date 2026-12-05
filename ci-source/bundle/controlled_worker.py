@@ -77,7 +77,7 @@ def admit(e, run, *, ssh=False):
     route = e["WORKER_ROUTE"]
     path = ".github/workflows/" + ROUTES[route][0]
     if ssh:
-        require(route in {"source", "display"} and e["SOURCE_DELIVERY"] == "")
+        require(route in {"source", "display", "web"} and e["SOURCE_DELIVERY"] == "")
     else:
         delivery(e["SOURCE_DELIVERY"], ROUTES[route][1])
     tag, sha = e["GITHUB_REF_NAME"], digest(e["ACTUAL_WORKFLOW_SHA"], 40)

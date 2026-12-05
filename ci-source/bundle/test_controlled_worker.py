@@ -63,9 +63,34 @@ class Binding(unittest.TestCase):
         run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
         with self.assertRaises(ValueError):
             worker.admit(e, run, ssh=True)
-        web, run = self.sample("web")
+        unconverted, run = self.sample("capture")
         with self.assertRaises(ValueError):
-            worker.admit({**web, "SOURCE_DELIVERY": ""}, run, ssh=True)
+            worker.admit({**unconverted, "SOURCE_DELIVERY": ""}, run, ssh=True)
+
+    def test_native_web_retains_event_and_request_binding(self):
+        for event, pr in (("push", None), ("workflow_dispatch", None), ("pull_request", 73)):
+            e, run = self.sample("web")
+            with self.assertRaises(ValueError):
+                worker.admit(e, run, ssh=True)
+            e["SOURCE_DELIVERY"] = ""
+            wire = json.loads(e["WORKER_REQUEST"])
+            wire.update(source_event=event, pr=pr, base="5"*40 if pr else None)
+            e["WORKER_REQUEST"] = canonical(wire)
+            e["RECEIPT_KEY"] = hashlib.sha256(canonical([
+                run["workflow_id"], run["path"], run["head_branch"], run["head_sha"],
+                run["actor"]["id"], e["WORKER_REQUEST"],
+            ]).encode()).hexdigest()
+            run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
+            self.assertEqual(worker.admit(e, run, ssh=True), "2"*40)
+            wire["source_event"] = "push" if pr else "pull_request"
+            e["WORKER_REQUEST"] = canonical(wire)
+            e["RECEIPT_KEY"] = hashlib.sha256(canonical([
+                run["workflow_id"], run["path"], run["head_branch"], run["head_sha"],
+                run["actor"]["id"], e["WORKER_REQUEST"],
+            ]).encode()).hexdigest()
+            run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
+            with self.assertRaises(ValueError):
+                worker.admit(e, run, ssh=True)
 
     def test_reject_ambiguous_or_wrong(self):
         e,r=self.sample()
