@@ -69,7 +69,7 @@ MANUAL_ROUTES = {route: (path, workflow_id) for route, (path, _, workflow_id) in
                  if route not in {"display", "release-source"}}
 
 
-def public_since(api, route):
+def route_since(api, route):
     name = "EMO_CI_EXECUTOR_" + SUFFIX[route].upper().replace("-", "_")
     try:
         row = api(P + "/actions/variables/" + name)
@@ -78,9 +78,11 @@ def public_since(api, route):
             return None
         raise
     need(row["name"] == name, "executor variable mismatch")
-    if row["value"] != "public":
+    mode = row["value"]
+    if mode not in ("shadow", "public") or (mode == "shadow" and route not in AUTO_ROUTES):
         return None
-    return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+    since = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+    return mode, since
 
 
 def canonical(value):
@@ -385,9 +387,9 @@ def main():
     requested = [choices.get("route")] if operation == "dispatch" else AUTO_ROUTES
     need(all(route in MANUAL_ROUTES or route == "release-source" for route in requested),
          "unknown or retired route")
-    switched = {route: public_since(api, route) for route in requested}
+    switched = {route: route_since(api, route) for route in requested}
     if operation == "discover" and not any(switched.values()):
-        print("discovery skipped: no formally enabled routes")
+        print("discovery skipped: no shadow or formally enabled routes")
         return
     since = None
     if operation == "discover":
@@ -419,15 +421,17 @@ def main():
     else:
         requests = []
         for route, workflow in catalog.items():
-            lower = max(since, switched[route]).isoformat().replace("+00:00", "Z")
-            requests.extend(discover(api, {route: workflow}, created_since=lower, actors=("jsdfhasuh",)))
+            lower = max(since, switched[route][1]).isoformat().replace("+00:00", "Z")
+            found = discover(api, {route: workflow}, created_since=lower, actors=("jsdfhasuh",))
+            print(f"discovery route={route} mode={switched[route][0]} candidates={len(found)}")
+            requests.extend(found)
     for item in requests:
         try:
             route = item["route"]
-            current = public_since(api, route)
+            current = route_since(api, route)
             if current != switched[route]:
                 continue  # Changed during scan: no new dispatch.
-            dispatch_direct(gh, api, store, journal, item, public=current is not None)
+            dispatch_direct(gh, api, store, journal, item, public=current is not None and current[0] == "public")
         except (Refused, KeyError, ValueError, RuntimeError) as exc:
             print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: kept ({type(exc).__name__})")
 
