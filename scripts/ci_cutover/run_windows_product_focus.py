@@ -7,11 +7,16 @@ import sys
 from tempfile import TemporaryDirectory
 
 NODES = (
-    "tests/designer/test_runtime_event_refresh.py::testBurstRetainsEveryEventAndRendersLatestOnce",
-    "tests/designer/test_runtime_event_refresh.py::testContinuousEventsDoNotPostponeRefreshOrQtHeartbeat",
-    "tests/sqlite_writer/test_user_path.py::testCompleteSqliteDesignerPath",
-    "tests/sqlite_writer/test_user_path.py::testRelativeSqliteInspectionUsesPublishedRuntimeDirectory",
+    "tests/designer/test_runtime_job_workbench.py::testNativeWhileLogsWarningDeviceReturnAndTimeline",
+    "tests/ui/operator_view/test_production_window.py::testCompactBusinessOverlayDoesNotResizePageAndCanStop",
 )
+
+
+def display_node(nodeid):
+    base, _, parameter = nodeid.partition("[")
+    if parameter in {"compact]", "hidden]"} and base == NODES[1]:
+        return base + " mode=" + parameter[:-1]
+    return base
 
 
 def run_tests():
@@ -27,7 +32,7 @@ def run_tests():
     class FocusNotes:
         def pytest_runtest_logstart(self, nodeid, location):
             if known(nodeid):
-                print(f"focus started={nodeid.split('[', 1)[0]}", file=summary, flush=True)
+                print(f"focus started={display_node(nodeid)}", file=summary, flush=True)
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
@@ -50,12 +55,12 @@ def run_tests():
                         locations.append(location)
                 if len(locations) >= 2:
                     break
-            print(f"focus failure={item.nodeid.split('[', 1)[0]} phase={result.when} category={category} "
+            print(f"focus failure={display_node(item.nodeid)} phase={result.when} category={category} "
                   f"location={','.join(locations) or 'not-recorded'}", file=summary, flush=True)
 
         def pytest_runtest_logreport(self, report):
             if known(report.nodeid) and report.when == "call" and report.passed:
-                print(f"focus passed={report.nodeid.split('[', 1)[0]}", file=summary, flush=True)
+                print(f"focus passed={display_node(report.nodeid)}", file=summary, flush=True)
 
     with summary:
         return pytest.main(["-q", "--tb=no", *NODES], plugins=[FocusNotes()])
@@ -76,14 +81,19 @@ def main():
         return 1
     with TemporaryDirectory(prefix="emo-focus-") as temp:
         summary = Path(temp) / "phases.txt"
-        result = subprocess.run([sys.executable, "-I", __file__, "--child", str(summary)],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        try:
+            result = subprocess.run([sys.executable, "-I", __file__, "--child", str(summary)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=8 * 60, check=False)
+            exit_code = result.returncode
+        except subprocess.TimeoutExpired:
+            exit_code = 124
         if summary.is_file():
             for line in summary.read_text(encoding="utf-8").splitlines():
                 if re.fullmatch(r"focus (?:started|passed|failure)=[A-Za-z0-9_./:=, -]{1,470}", line):
                     print(line, flush=True)
-    print(f"focus pytest_exit={result.returncode} (0x{result.returncode & 0xffffffff:08X})", flush=True)
-    return 0 if result.returncode == 0 else 1
+    print(f"focus pytest_exit={exit_code} (0x{exit_code & 0xffffffff:08X})", flush=True)
+    return 0 if exit_code == 0 else 1
 
 
 if __name__ == "__main__":
