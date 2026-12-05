@@ -7,7 +7,7 @@ WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 CALL = (
     "uses: jsdfhasuh/python_build_scripts/.github/workflows/"
     "windows-package-mainline-v2.yml"
-    "@9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20"
+    "@83a92c270d7c613809097d354f37feba2a57ae4b"
 )
 
 
