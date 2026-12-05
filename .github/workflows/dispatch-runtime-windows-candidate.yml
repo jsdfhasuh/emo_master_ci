@@ -20,7 +20,7 @@ jobs:
   ingress:
     if: >-
       github.repository_id == '1468905732' &&
-      github.ref == 'refs/tags/ci-worker-native-runtime-buildonly-ssh-v1' &&
+      github.ref == 'refs/tags/ci-worker-native-runtime-buildonly-ssh-v2' &&
       github.sha == vars.EMO_CI_NATIVE_RUNTIME_BUILDONLY_WORKER_SHA &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
@@ -58,9 +58,11 @@ jobs:
           exec python3 -I controller/ci-source/bundle/controlled_worker.py admit-ssh
   windows:
     needs: ingress
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@fa4d9a282ee6170ee7c60579c6777cdb4f51a9b8
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20
     permissions:
       contents: read
+    secrets:
+      EMO_PRODUCT_SOURCE_DEPLOY_KEY: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
     with:
       product_sha: ${{ needs.ingress.outputs.execution_sha }}
       runtime_only: true
