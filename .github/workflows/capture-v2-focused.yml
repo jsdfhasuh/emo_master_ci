@@ -46,7 +46,7 @@ jobs:
       - name: Match the display resolution from the first focus run
         shell: powershell
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
-      - name: Verify checkout, install dependencies and verify three repaired cases
+      - name: Verify checkout, install dependencies and verify repaired cases and the relative-path guard
         shell: pwsh
         run: |
           python -I ../controller/scripts/ci_cutover/run_windows_product_focus.py

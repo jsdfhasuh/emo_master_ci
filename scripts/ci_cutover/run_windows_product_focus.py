@@ -10,6 +10,7 @@ NODES = (
     "tests/designer/test_runtime_event_refresh.py::testBurstRetainsEveryEventAndRendersLatestOnce",
     "tests/designer/test_runtime_event_refresh.py::testContinuousEventsDoNotPostponeRefreshOrQtHeartbeat",
     "tests/sqlite_writer/test_user_path.py::testCompleteSqliteDesignerPath",
+    "tests/sqlite_writer/test_user_path.py::testRelativeSqliteInspectionUsesPublishedRuntimeDirectory",
 )
 
 
