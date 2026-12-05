@@ -26,6 +26,7 @@ from github_broker_transport import (
 )
 from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
+from owner_preflight import exact_rules
 from product_queue import clear, locators, marker, signal
 from route_contexts import SUFFIX, context_for
 from settlement import assess
@@ -164,7 +165,8 @@ def public_claim(entry, worker_id):
     return dict(route=b.route, target_sha=b.execute, worker_id=worker_id, worker_attempt=1,
                 worker_sha=r.worker_sha, worker_tag=r.tag, workflow_id=r.workflow,
                 workflow_path=r.path, dispatch_key=r.identifier(), actor_id=r.actor,
-                event=b.event, packager_sha=PACKAGE_WORKFLOW_REVISIONS[r.tag.endswith("-ssh-v1")])
+                event=b.event, packager_sha=("83a92c270d7c613809097d354f37feba2a57ae4b" if r.tag == "ci-worker-public-control-v1"
+                    else PACKAGE_WORKFLOW_REVISIONS[r.tag.endswith("-ssh-v1")]))
 
 
 def live_origin(api, run, attempt):
@@ -239,7 +241,11 @@ def dispatch_direct(gh, api, store, journal, item):
     # Deployment supplies one reviewed immutable ref. Missing admission fails
     # before the ledger or product is touched.
     pin = sha(api(C + "/actions/variables/EMO_CI_PUBLIC_CONTROL_WORKER_SHA")["value"])
+    exact_rules(api, PUBLIC, "tag", "refs/tags/" + tag, {"update", "deletion"})
     need(gh.worker_tag(tag) == pin, "reviewed native Worker not admitted")
+    source_policy = api(C + "/environments/emo-product-source-readonly/deployment-branch-policies")
+    need(any(p["type"] == "tag" and p["name"] == tag for p in source_policy["branch_policies"]),
+         "reviewed Worker tag is not in the read-only checkout Environment")
     _, filename, workflow_id = ROUTES[route]
     path = ".github/workflows/" + filename
     gh.read_workflow(workflow_id, path)

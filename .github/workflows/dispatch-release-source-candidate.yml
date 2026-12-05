@@ -20,8 +20,8 @@ jobs:
   ingress:
     if: >-
       github.repository_id == '1468905732' &&
-      github.ref == 'refs/tags/ci-worker-native-release-source-ssh-v2' &&
-      github.sha == vars.EMO_CI_NATIVE_RELEASE_SOURCE_WORKER_SHA &&
+      ((github.ref == 'refs/tags/ci-worker-native-release-source-ssh-v2' && github.sha == vars.EMO_CI_NATIVE_RELEASE_SOURCE_WORKER_SHA) ||
+       (github.ref == 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA)) &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
     runs-on: ubuntu-latest
@@ -50,7 +50,7 @@ jobs:
           RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: release-source
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
-          PINNED_WORKER_SHA: ${{ vars.EMO_CI_NATIVE_RELEASE_SOURCE_WORKER_SHA }}
+          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_RELEASE_SOURCE_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
           PUB_RUN_READ_TOKEN: ${{ github.token }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}

@@ -20,8 +20,8 @@ jobs:
   ingress:
     if: >-
       github.repository_id == '1468905732' &&
-      github.ref == 'refs/tags/ci-worker-native-designer-validation-ssh-v2' &&
-      github.sha == vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA &&
+      ((github.ref == 'refs/tags/ci-worker-native-designer-validation-ssh-v2' && github.sha == vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA) ||
+       (github.ref == 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA)) &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
     runs-on: ubuntu-latest
@@ -49,7 +49,7 @@ jobs:
           RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: windows-package
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
-          PINNED_WORKER_SHA: ${{ vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA }}
+          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
           PUB_RUN_READ_TOKEN: ${{ github.token }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
@@ -58,7 +58,7 @@ jobs:
           exec python3 -I controller/ci-source/bundle/controlled_worker.py admit-ssh
   windows:
     needs: ingress
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@9b936f8f6cc3b25e2fce69fd4c56da8ff7142b20
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@83a92c270d7c613809097d354f37feba2a57ae4b
     permissions:
       contents: read
     secrets:
