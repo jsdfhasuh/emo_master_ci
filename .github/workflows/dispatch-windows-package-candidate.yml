@@ -1,84 +1,67 @@
-name: Event-bound Windows frozen package (dark pilot)
+name: Event-bound designer-validation (native checkout)
 run-name: emo-ci-candidate-${{ inputs.receipt_key }}
 on:
   workflow_dispatch:
     inputs:
-      source_delivery:
-        description: Nonsecret private Broker slot commitments, only for controlled mode
-        required: false
-        type: string
       receipt_key:
         description: Opaque exact broker request SHA-256 (not credentials)
         required: true
         type: string
+      source_delivery:
+        description: Unused for native checkout; legacy delivery payloads are rejected
+        required: false
+        type: string
       request:
+        description: Bounded broker identity record, not credentials
         required: true
         type: string
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  admit:
-    permissions:
-      contents: read
-      actions: read
+  ingress:
     if: >-
       github.repository_id == '1468905732' &&
-      vars.EMO_CI_WINDOWS_DARK_PILOT == 'true' &&
-      startsWith(github.ref, 'refs/tags/ci-worker-') &&
-      github.workflow_sha == vars.EMO_CI_CANDIDATE_WORKER_SHA &&
+      github.ref == 'refs/tags/ci-worker-native-designer-validation-ssh-v1' &&
+      github.sha == vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      execution_sha: ${{ steps.controlled.outputs.execution_sha || steps.verify.outputs.execution_sha }}
-      release_tag: ${{ steps.controlled.outputs.release_tag || steps.verify.outputs.release_tag }}
+      execution_sha: ${{ steps.bind.outputs.execution_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: controller
           persist-credentials: false
-      - name: Refuse source mode mismatch (never downgrade)
+          sparse-checkout: |
+            scripts/ci_cutover
+            .github/ci-cutover
+            ci-source/bundle
+      - name: Verify broker request and exact product event
+        id: bind
         shell: bash
         env:
-          ENABLED: ${{ vars.EMO_CI_CONTROLLED_SOURCE_ENABLED }}
-          DELIVERY: ${{ inputs.source_delivery }}
-        run: |
-          case "$ENABLED" in
-            ''|false) test -z "$DELIVERY" ;;
-            true) test -n "$DELIVERY" ;;
-            *) exit 1 ;;
-          esac
-      - name: Verify protected Broker and bound private request
-        id: controlled
-        if: inputs.source_delivery != ''
-        env:
-          WORKER_REQUEST: ${{ inputs.request }}
+          SOURCE_DELIVERY: ${{ inputs.source_delivery }}
           RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: windows-package
-          SOURCE_DELIVERY: ${{ inputs.source_delivery }}
-          PINNED_WORKER_SHA: ${{ vars.EMO_CI_CANDIDATE_WORKER_SHA }}
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
-          PUB_RUN_READ_TOKEN: ${{ github.token }}
+          PINNED_WORKER_SHA: ${{ vars.EMO_CI_NATIVE_DESIGNER_VALIDATION_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: python3 -I controller/ci-source/bundle/controlled_worker.py admit
-      - name: Verify trusted source event and exact commit
-        if: inputs.source_delivery == ''
-        id: verify
-        env:
-          WORKER_ROUTE: windows-package
+          PUB_RUN_READ_TOKEN: ${{ github.token }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
           WORKER_REQUEST: ${{ inputs.request }}
-        run: python3 controller/scripts/ci_cutover/windows_ingress.py
+        run: |
+          exec python3 -I controller/ci-source/bundle/controlled_worker.py admit-ssh
   windows:
-    needs: admit
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@a167ebbfafbf804b77a98c868610483de3428b4e
+    needs: ingress
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@fa4d9a282ee6170ee7c60579c6777cdb4f51a9b8
     permissions:
       contents: read
-      issues: read
     with:
-      controlled_delivery: ${{ inputs.source_delivery }}
-      product_sha: ${{ needs.admit.outputs.execution_sha }}
+      product_sha: ${{ needs.ingress.outputs.execution_sha }}
       designer_only: true
       recipient: ${{ vars.CI_EVIDENCE_RECIPIENT_V2 }}

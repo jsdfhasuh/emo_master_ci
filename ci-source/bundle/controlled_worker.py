@@ -24,12 +24,17 @@ ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
     "runtime-windows": ("dispatch-runtime-windows-candidate.yml", {"runtime-buildonly"})}
 
 
+LEGACY_PACKAGER = "e0204fe6fe83b0f31818d88e4f296c70e230d172"
+NATIVE_PACKAGER = "91766f6d18ca9a333f64cf1c6030202457ec4a8a"
+NATIVE_BUILD_ROUTES = {"windows-package", "runtime-windows", "release-source"}
+DIAGNOSTIC_ROUTES = ("capture", "a18", "stop", "sqlite-failure", "sqlite-append", "credit")
+
 ROUTES.update({
     "web": ("dispatch-web-candidate.yml", {"linux-web", "windows-web", "windows-owning-runtime"}),
     "display": ("dispatch-display-candidate.yml", {"display"}),
     "release-source": ("dispatch-release-source-candidate.yml", {"release-source"}),
     **{r: (f"dispatch-{r}.yml", {r}) for r in
-       ("capture", "a18", "stop", "sqlite-failure", "sqlite-append", "credit")},
+       DIAGNOSTIC_ROUTES},
 })
 
 
@@ -77,7 +82,7 @@ def admit(e, run, *, ssh=False):
     route = e["WORKER_ROUTE"]
     path = ".github/workflows/" + ROUTES[route][0]
     if ssh:
-        require(route in {"source", "display", "web"} and e["SOURCE_DELIVERY"] == "")
+        require(route in {"source", "display", "web", *DIAGNOSTIC_ROUTES, *NATIVE_BUILD_ROUTES} and e["SOURCE_DELIVERY"] == "")
     else:
         delivery(e["SOURCE_DELIVERY"], ROUTES[route][1])
     tag, sha = e["GITHUB_REF_NAME"], digest(e["ACTUAL_WORKFLOW_SHA"], 40)
@@ -112,13 +117,13 @@ def admit(e, run, *, ssh=False):
     digest(obj["head"],40)
     execution = digest(obj["execution"],40)
     if obj["pr"] is not None:
-        require(route != "runtime-windows" and not (ssh and route == "display"))
+        require(route != "runtime-windows" and not (ssh and route in {"display", *DIAGNOSTIC_ROUTES}))
         number(obj["pr"]); digest(obj["base"],40)
     else:
         require(obj["base"] is None and (route == "runtime-windows" or obj["head"] == execution))
     if route == "runtime-windows":
         ref = obj["source_ref"]
-        require(obj["packager_ref"] == "e0204fe6fe83b0f31818d88e4f296c70e230d172")
+        require(obj["packager_ref"] == (NATIVE_PACKAGER if ssh else LEGACY_PACKAGER))
         require(type(ref) is str and 0 < len(ref) <= 200)
         if re.fullmatch(r"[0-9a-f]{40}", ref):
             require(ref == execution)
@@ -204,3 +209,4 @@ if __name__ == "__main__":
         main(sys.argv[1], os.environ)
     except Exception:
         raise SystemExit("controlled_source=refused") from None
+

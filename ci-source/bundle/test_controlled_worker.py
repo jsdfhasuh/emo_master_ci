@@ -63,9 +63,43 @@ class Binding(unittest.TestCase):
         run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
         with self.assertRaises(ValueError):
             worker.admit(e, run, ssh=True)
-        unconverted, run = self.sample("capture")
-        with self.assertRaises(ValueError):
-            worker.admit({**unconverted, "SOURCE_DELIVERY": ""}, run, ssh=True)
+
+    def test_native_diagnostics_keep_exact_workflow_and_reject_pr(self):
+        for route in worker.DIAGNOSTIC_ROUTES:
+            with self.subTest(route=route):
+                e, run = self.sample(route)
+                e["SOURCE_DELIVERY"] = ""
+                self.assertEqual(worker.admit(e, run, ssh=True), "2" * 40)
+                with self.assertRaises(ValueError):
+                    worker.admit(e, {**run, "path": ".github/workflows/dispatch-display-candidate.yml"}, ssh=True)
+                wire = json.loads(e["WORKER_REQUEST"])
+                wire.update(pr=73, base="5" * 40)
+                e["WORKER_REQUEST"] = canonical(wire)
+                e["RECEIPT_KEY"] = hashlib.sha256(canonical([
+                    run["workflow_id"], run["path"], run["head_branch"], run["head_sha"],
+                    run["actor"]["id"], e["WORKER_REQUEST"],
+                ]).encode()).hexdigest()
+                run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
+                with self.assertRaises(ValueError):
+                    worker.admit(e, run, ssh=True)
+
+    def test_native_build_routes_keep_packager_selection(self):
+        for route in ("windows-package", "runtime-windows", "release-source"):
+            with self.subTest(route=route):
+                e, run = self.sample(route)
+                e["SOURCE_DELIVERY"] = ""
+                if route == "runtime-windows":
+                    with self.assertRaises(ValueError):
+                        worker.admit(e, run, ssh=True)
+                    wire = json.loads(e["WORKER_REQUEST"])
+                    wire["packager_ref"] = worker.NATIVE_PACKAGER
+                    e["WORKER_REQUEST"] = canonical(wire)
+                    e["RECEIPT_KEY"] = hashlib.sha256(canonical([
+                        run["workflow_id"], run["path"], run["head_branch"], run["head_sha"],
+                        run["actor"]["id"], e["WORKER_REQUEST"],
+                    ]).encode()).hexdigest()
+                    run["display_title"] = "emo-ci-candidate-" + e["RECEIPT_KEY"]
+                self.assertEqual(worker.admit(e, run, ssh=True), "2" * 40)
 
     def test_native_web_retains_event_and_request_binding(self):
         for event, pr in (("push", None), ("workflow_dispatch", None), ("pull_request", 73)):
@@ -167,3 +201,4 @@ class Binding(unittest.TestCase):
             self.assertFalse((Path(tmp)/"controlled-source-recipient").exists())
 
 if __name__ == "__main__": unittest.main()
+
