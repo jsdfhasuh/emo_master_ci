@@ -33,19 +33,32 @@ def private_environment(extra):
     return env
 
 
+def windows_program_files(env):
+    # CPython exposes Windows environment names in uppercase; env is now a dict.
+    return [Path(env[key]) for key in ("PROGRAMW6432", "PROGRAMFILES", "PROGRAMFILES(X86)")
+            if env.get(key)]
+
+
 def resolve_windows_git_bash(env):
     """Find Git for Windows, not System32's Windows Subsystem for Linux shim."""
-    for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
-        if value := env.get(key):
-            candidate = Path(value) / "Git" / "bin" / "bash.exe"
-            if candidate.is_file():
-                return str(candidate.resolve())
+    for root in windows_program_files(env):
+        candidate = root / "Git" / "bin" / "bash.exe"
+        if candidate.is_file():
+            return str(candidate.resolve())
     if git := shutil.which("git", path=env.get("PATH", "")):
         git_root = Path(git).resolve().parent.parent
         candidate = git_root / "bin" / "bash.exe"
         if (git_root / "usr" / "bin" / "bash.exe").is_file() and candidate.is_file():
             return str(candidate.resolve())
     return None
+
+
+def resolve_windows_powershell(env):
+    for root in windows_program_files(env):
+        candidate = root / "PowerShell" / "7" / "pwsh.exe"
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return shutil.which("pwsh.exe", path=env.get("PATH", ""))
 
 
 def shell_command(step, platform, env):
@@ -57,7 +70,8 @@ def shell_command(step, platform, env):
         return ([bash, "--noprofile", "--norc", "-eo", "pipefail"] if bash else None,
                 ".sh", step["run"])
     if step["shell"] == "pwsh":
-        pwsh = shutil.which("pwsh", path=env.get("PATH", ""))
+        pwsh = (resolve_windows_powershell(env) if platform == "windows-latest"
+                else shutil.which("pwsh", path=env.get("PATH", "")))
         script = ("$ErrorActionPreference = 'Stop'\n" + step["run"]
                   + "\nif (Test-Path variable:LASTEXITCODE) { exit $LASTEXITCODE }")
         return ([pwsh, "-NoProfile", "-NonInteractive", "-File"] if pwsh else None,
