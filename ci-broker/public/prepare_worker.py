@@ -1,0 +1,74 @@
+"""Provision the shared Worker ref on the protected public controller, not on a product runner."""
+import os
+
+from github_broker_transport import PUBLIC, Rejected, need, sha
+from owner_preflight import exact_rules
+
+TAG = "ci-worker-public-control-v1"
+RULE = "emo-ci-public-control-worker-v1"
+VARIABLE = "EMO_CI_PUBLIC_CONTROL_WORKER_SHA"
+ENV = "emo-product-source-readonly"
+C = "/repos/" + PUBLIC
+
+
+def _optional(get, path):
+    try:
+        return get(path)
+    except Rejected as exc:
+        if str(exc) != "read HTTP 404":
+            raise
+        return None
+
+
+def prepare(gh, get):
+    """Called only after controller.preflight, for owner workflow_dispatch on protected main."""
+    need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "manual prepare only")
+    need(os.environ["GITHUB_ACTOR_ID"] == "49879362"
+         and os.environ["GITHUB_TRIGGERING_ACTOR"] == os.environ["GITHUB_ACTOR"],
+         "prepare needs the original owner")
+    pin = sha(os.environ["GITHUB_SHA"])
+    main = get(C + "/branches/main")
+    need(main["protected"] is True and main["commit"]["sha"] == pin, "prepare only current protected main")
+    ref = "refs/tags/" + TAG
+    ref_url = C + "/git/ref/tags/" + TAG
+    variable_url = C + "/actions/variables/" + VARIABLE
+    env_url = C + "/environments/" + ENV
+    policy_url = env_url + "/deployment-branch-policies"
+    need(get(env_url)["deployment_branch_policy"] == {
+        "protected_branches": False, "custom_branch_policies": True}, "SSH Environment must already exist and restrict refs")
+    tag = _optional(get, ref_url)
+    var = _optional(get, variable_url)
+    need(tag is None or (tag["object"]["sha"] == pin and tag["object"]["type"] == "commit"), "existing tag differs")
+    need(var is None or (var["name"] == VARIABLE and var["value"] == pin), "existing Worker SHA differs")
+    rules = get(C + "/rulesets?includes_parents=true&per_page=100")
+    need(isinstance(rules, list) and len(rules) < 100, "incomplete ruleset inventory")
+    existing = [r for r in rules if r["name"] == RULE]
+    need(len(existing) <= 1, "ambiguous tag ruleset")
+    if not existing:
+        print("prepare: create exact tag ruleset", flush=True)
+        gh._request("POST", C + "/rulesets", {
+            "name": RULE, "target": "tag", "enforcement": "active", "bypass_actors": [],
+            "conditions": {"ref_name": {"include": [ref], "exclude": []}},
+            "rules": [{"type": "update"}, {"type": "deletion"}]}, expected=201)
+    exact_rules(get, PUBLIC, "tag", ref, {"update", "deletion"})
+    if tag is None:
+        print("prepare: create fixed tag", flush=True)
+        gh._request("POST", C + "/git/refs", {"ref": ref, "sha": pin}, expected=201)
+    need(gh.worker_tag(TAG) == pin, "fixed Worker tag readback differs")
+
+    def admitted():
+        data = get(policy_url + "?per_page=100")
+        policies = data["branch_policies"]
+        need(data["total_count"] == len(policies), "incomplete SSH Environment policy list")
+        return any(p["name"] == TAG and p["type"] == "tag" for p in policies)
+
+    if not admitted():
+        print("prepare: admit exact tag to SSH Environment", flush=True)
+        gh._request("POST", policy_url, {"name": TAG, "type": "tag"}, expected=200)
+    need(admitted(), "SSH Environment tag policy readback differs")
+    if var is None:
+        print("prepare: set Worker SHA", flush=True)
+        gh._request("POST", C + "/actions/variables", {"name": VARIABLE, "value": pin}, expected=201)
+    need(get(variable_url)["value"] == pin, "Worker SHA readback differs")
+    print(f"public Worker prepared: {TAG} {pin}; no product changes")
+    return var is None
