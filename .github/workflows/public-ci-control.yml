@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jsdfhasuh/test
-          ref: b153ffc7035f4aee964afa56a3a5deca4ba9fe29
+          ref: a95cbe5b622529b5ec8571134565569a31fecde3
           token: ${{ secrets.EMO_CI_TOKEN }}
           persist-credentials: false
           path: broker-helpers
