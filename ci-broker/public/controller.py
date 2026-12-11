@@ -19,6 +19,7 @@ sys.path.insert(0, str(HELPERS / "core"))
 
 from broker_tick import tick
 from discovery import discover, manual
+from dispatch_diagnostics import source_refusal
 from dispatch_once import ApprovedRequest, DispatchClaims, match_run, reconcile_run, send_once
 from durable_claims import Ledger, bind_key
 from github_broker_transport import (
@@ -433,7 +434,8 @@ def main():
                 continue  # Changed during scan: no new dispatch.
             dispatch_direct(gh, api, store, journal, item, public=current is not None and current[0] == "public")
         except (Refused, KeyError, ValueError, RuntimeError) as exc:
-            print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: kept ({type(exc).__name__})")
+            hint = source_refusal(exc) if item["route"] == "source" and isinstance(exc, Refused) else ""
+            print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: kept ({type(exc).__name__}){hint}")
 
 
 if __name__ == "__main__":
