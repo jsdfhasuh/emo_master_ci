@@ -45,7 +45,7 @@ def select():
             output.write("run_full=true\n")
         print("Unreviewed selector revision: full Source checks.")
         return
-    parents = subprocess.check_output(["git", "show", "-s", "--format=%P", "HEAD"], cwd=product, text=True).split()
+    parents = subprocess.check_output(["git", "rev-list", "--parents", "-1", "HEAD"], cwd=product, text=True).split()[1:]
     before = wire.get("scope_before") if os.environ.get("BASE_CHECKOUT") == "success" else None
     env = dict(os.environ)
     if before:

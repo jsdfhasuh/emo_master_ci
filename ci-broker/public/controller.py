@@ -17,11 +17,11 @@ HELPERS = HERE.parents[1] / "broker-helpers" / "ci-broker" / "native"
 sys.path.insert(0, str(HELPERS))
 sys.path.insert(0, str(HELPERS / "core"))
 
-from broker_tick import tick
-from discovery import discover, manual
+from broker_tick import DefiniteRejection, tick
+from discovery import _merge, discover, manual
 from dispatch_diagnostics import source_refusal
 from dispatch_once import ApprovedRequest, DispatchClaims, match_run, reconcile_run, send_once
-from durable_claims import Ledger, bind_key
+from durable_claims import Ledger, State, bind_key
 from github_broker_transport import (
     GitHub, IDS, LEDGER, PRIVATE, PRODUCT, PUBLIC, Rejected, Refused,
     StatusWriter, ident, need, sha,
@@ -29,13 +29,13 @@ from github_broker_transport import (
 from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
-from prepare_worker import CORE_TAG, CORE_VARIABLE, TAG, VARIABLE, prepare
+from prepare_worker import CORE_TAG, CORE_VARIABLE, SOURCE_TAG, SOURCE_VARIABLE, TAG, VARIABLE, prepare
 from release_event import release_validation
 from product_queue import clear, locators, marker, signal
 from native_source_scope import push_before
 from route_contexts import SUFFIX, context_for, matches
 from settlement import assess
-from terminal_policy import Generation, Observation
+from terminal_policy import Generation, Observation, terminal
 from trusted_route import Bound
 
 OWNER = 49879362
@@ -109,7 +109,9 @@ class DirectRequest(ApprovedRequest):
              "unapproved route or repository")
         pathinfo = ROUTES[obj["route"]]
         need(self.workflow == pathinfo[2] and self.path == ".github/workflows/" + pathinfo[1]
-             and self.actor == OWNER and (self.tag == TAG or (self.tag == CORE_TAG and obj["route"] in {"source", "web"})),
+             and self.actor == OWNER and (self.tag == TAG
+                  or (self.tag == CORE_TAG and obj["route"] in {"source", "web"})
+                  or (self.tag == SOURCE_TAG and obj["route"] == "source")),
              "unapproved runner")
         sha(self.worker_sha)
         sha(obj["head"])
@@ -211,6 +213,102 @@ def live_origin(api, run, attempt):
     return None
 
 
+def prior_source(journal, b, request):
+    if request.tag != SOURCE_TAG or b.route != "source" or b.event != "pull_request" or b.attempt == 1:
+        return None
+    # Attempt 2 may be the first admitted attempt if discovery missed attempt 1.
+    need(b.attempt == 2, "unsupported Source successor")
+    return journal.read((IDS[PRODUCT], b.run, 1, "source"))[1]
+
+
+def predecessor(gh, api, store, first, b, request):
+    """Only the same trusted PR's second native attempt can supersede a v2 failure."""
+    native = gh.read_run(PRODUCT, b.run)
+    need(b.attempt == 2 and b.contexts == ("emo-ci/source",) and b.check == b.execute == b.merge
+         and native["id"] == b.run and native["run_attempt"] == b.attempt
+         and native["event"] == b.event and native["path"] == ROUTES["source"][0]
+         and native["workflow_id"] == api(P + "/actions/workflows/ci.yml")["id"]
+         and native["repository"]["id"] == native["head_repository"]["id"] == IDS[PRODUCT]
+         and native["actor"]["id"] == native["triggering_actor"]["id"] == OWNER
+         and native["status"] == "completed" and native["conclusion"] == "skipped"
+         and _merge(api, native, IDS[PRODUCT]) == (b.pr, b.head, b.base, b.merge),
+         "not the current public Source PR rerun")
+    need(first and isinstance(first.request, DirectRequest) and first.request.tag == CORE_TAG
+         and replace(first.bound, attempt=2, worker_ref=b.worker_ref, worker_sha=b.worker_sha) == b
+         and dict(json.loads(first.request.wire), source_attempt=2) == json.loads(request.wire)
+         and gh.worker_tag(CORE_TAG) == first.bound.worker_sha == api(C + "/actions/variables/" + CORE_VARIABLE)["value"]
+         and gh.worker_tag(SOURCE_TAG) == b.worker_sha == api(C + "/actions/variables/" + SOURCE_VARIABLE)["value"],
+         "not the same reviewed Source admission")
+    digest = first.request.identifier()
+    dispatch = DispatchClaims(store, b.check, b.execute)
+    slot = dispatch.slot(digest)
+    _, claim = store.read(slot)
+    need(claim and dispatch.held(digest), "no prior Source dispatch")
+    previous = Generation(digest, b.check, b.execute, b.contexts[0], 1, ident(claim.generation.worker_run), 1)
+    need(claim.generation == replace(previous, context=slot[1]), "wrong prior Source worker")
+    return previous
+
+
+def exact_failure(writer, previous, state):
+    return (state and state.generation == previous and state.tries > 0 and state.owner is None and state.phase == "sealed"
+            and state.decision == ("failure", "verified_failure")
+            and writer.read(previous, state.decision) == "exact")
+
+
+def advance_source(gh, api, store, first, entry, observation, revision, state):
+    """Start a separate receipt only after all four new shards and coverage succeeded."""
+    generation = observation.generation
+    desired = terminal(generation, generation, observation, now=int(time()), deadline=entry.deadline)
+    if desired != ("success", "verified") or not state or state.owner is not None:
+        return False
+    previous = predecessor(gh, api, store, first, entry.bound, entry.request)
+    writer = StatusWriter(gh, entry.bound.run)
+    key = bind_key(generation)
+    if generation.worker_run == previous.worker_run:
+        return False
+    if state.generation == previous:
+        if not exact_failure(writer, previous, state):
+            return False
+        # Replace this exact sealed revision only. The journal and old receipts remain intact.
+        if not store.cas(key, revision, State(generation), token_hex(24)):
+            return False
+    elif state.generation != generation:
+        return False
+    elif state.phase == "uncertain":
+        # A late, independently authenticated terminal may be sealed, never resent.
+        return state.decision == desired and writer.read(generation, desired) == "exact"
+    elif state.phase not in ("idle", "sealed"):
+        return False
+    guard = Ledger(store).acquire(key)
+    if guard is None:
+        return False
+    with guard:
+        current = guard.snapshot()
+        if current.generation != generation or current.decision not in (None, desired):
+            return False
+        if current.phase not in ("idle", "sealed"):
+            return False
+        if current.tries and current.decision == desired and writer.read(generation, desired) in ("exact", "own_pending"):
+            return True
+        if current.phase != "idle" or current.tries or writer.read(previous, ("failure",)) != "exact":
+            return False
+        if current.decision is None:
+            guard.freeze(desired)
+        guard.claim()
+        # Never classify a foreign terminal as absent or pending. The normal tick
+        # still requires an authenticated, independently read-back new receipt.
+        try:
+            writer.post(generation, ("pending",))
+        except DefiniteRejection:
+            guard.release_claim()
+            return False
+        if writer.read(generation, desired) != "own_pending":
+            guard.uncertain()
+            return False
+        guard.release_claim()
+    return True
+
+
 def settle_existing(gh, api, store, journal, *, wanted=None):
     for origin, attempt in locators(gh):
         try:
@@ -244,16 +342,21 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
                 if not (len(b.contexts) == 1 and matches(route, b.contexts[0]) and
                         (isinstance(request, DirectRequest) or b.contexts == (context_for(route, public=False),))):
                     continue  # Historical schema-1 admissions never gain formal write permission.
-                generation = Generation(key, b.check, b.execute, b.contexts[0], 1, worker, 1)
+                rerun = prior_source(journal, b, request)
+                generation = Generation(key, b.check, b.execute, b.contexts[0], 2 if rerun else 1, worker, 1)
+                observation = Observation(generation, report["state"], report["state"], native_jobs=True)
                 gkey = bind_key(generation)
                 ledger = Ledger(store)
-                _, old = store.read(gkey)
-                if old is None:
+                rev, old = store.read(gkey)
+                if rerun:
+                    if report["reason"] != "full_source_verified" or not advance_source(
+                            gh, api, store, rerun, entry, observation, rev, old):
+                        continue
+                elif old is None:
                     ledger.install(generation)
                 elif old.generation != generation:
                     continue  # Never replace another generation in a migration sweep.
-                result = tick(ledger, StatusWriter(gh, origin), gkey, generation,
-                              Observation(generation, report["state"], report["state"], native_jobs=True),
+                result = tick(ledger, StatusWriter(gh, origin), gkey, generation, observation,
                               now=int(time()), deadline=entry.deadline)
                 _, final = store.read(gkey)
                 if (result == "sealed" and final.generation == generation
@@ -264,26 +367,32 @@ def settle_existing(gh, api, store, journal, *, wanted=None):
             print(f"existing origin={origin}/{attempt}: kept ({type(exc).__name__})")
 
 
+def fresh_worker(api, route):
+    # A pin is created last, after admission. Never migrate a recorded request.
+    versions = []
+    if route == "source":
+        versions.append((SOURCE_TAG, SOURCE_VARIABLE))
+    if route in {"source", "web"}:
+        versions.append((CORE_TAG, CORE_VARIABLE))
+    for tag, variable in versions:
+        try:
+            api(C + "/actions/variables/" + variable)
+        except Rejected as exc:
+            if str(exc) != "read HTTP 404":
+                raise
+        else:
+            return tag
+    return TAG
+
+
 def dispatch_direct(gh, api, store, journal, item, *, public):
     route = item["route"]
     origin = item["product_origin_id"]
     attempt = item["product_origin_attempt"]
     slot = IDS[PRODUCT], origin, attempt, route
     rev, old = journal.read(slot)
-    if old is not None:
-        tag = old.request.tag
-    elif route in {"source", "web"}:
-        try:
-            api(C + "/actions/variables/" + CORE_VARIABLE)
-        except Rejected as exc:
-            if str(exc) != "read HTTP 404":
-                raise
-            tag = TAG
-        else:
-            tag = CORE_TAG
-    else:
-        tag = TAG
-    variable = CORE_VARIABLE if tag == CORE_TAG else VARIABLE
+    tag = old.request.tag if old is not None else fresh_worker(api, route)
+    variable = {SOURCE_TAG: SOURCE_VARIABLE, CORE_TAG: CORE_VARIABLE, TAG: VARIABLE}[tag]
     # Deployment supplies one reviewed immutable ref. Missing admission fails
     # before the ledger or product is touched.
     pin = sha(api(C + "/actions/variables/" + variable)["value"])
@@ -300,7 +409,7 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
     designer_pr = route == "windows-package" and event == "pull_request"
     execution = item["head_sha"] if designer_pr else target
     opts = {}
-    if route == "source" and tag == CORE_TAG:
+    if route == "source" and tag in (CORE_TAG, SOURCE_TAG):
         before = None
         if old is not None:
             before = json.loads(old.request.wire).get("scope_before")
@@ -337,14 +446,24 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
             legacy_wire = canonical(dict(json.loads(req.wire), execution=target))
             req, b = replace(req, wire=legacy_wire), replace(b, execute=target)
         need(old.request == req and old.bound == b, "event already bound to another version")
-    else:
+    claims = DispatchClaims(store, b.check, b.execute)
+    if old is not None and claims.held(req.identifier()):
+        return
+    first = prior_source(journal, b, req)
+    if first:
+        previous = predecessor(gh, api, store, first, b, req)
+        _, state = store.read(bind_key(previous))
+        need(exact_failure(StatusWriter(gh, origin), previous, state), "prior Source not a sealed failure")
+    elif tag == SOURCE_TAG and event == "pull_request" and attempt > 1:
+        probe = Generation(req.identifier(), b.check, b.execute, b.contexts[0], 1, None, None)
+        _, state = store.read(bind_key(probe))
+        need(state is None and StatusWriter(gh, origin).read(probe, ("success",)) == "absent",
+             "unverified earlier Source status")
+    if old is None:
         started = int(time())
         signal(gh, marker(origin, attempt))
         need(journal.cas(slot, rev, Admission(b, req, started, started + 86400), token_hex(24)),
              "admission not confirmed")
-    claims = DispatchClaims(store, b.check, b.execute)
-    if claims.held(req.identifier()):
-        return
     worker = send_once(gh, claims, req)
     if worker is not None:
         print(f"origin={origin}/{attempt} worker={worker}: dispatched once")
@@ -368,8 +487,8 @@ def main():
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return
-        need(request_batch in ("", "core-v2"), "unsupported prepare input")
-        prepare(gh, api, core=request_batch == "core-v2")
+        need(request_batch in ("", "core-v2", "source-v3"), "unsupported prepare input")
+        prepare(gh, api, core=request_batch == "core-v2", source=request_batch == "source-v3")
         return
     store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
     if event == "workflow_run":

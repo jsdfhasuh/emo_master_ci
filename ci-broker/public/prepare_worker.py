@@ -10,6 +10,9 @@ VARIABLE = "EMO_CI_PUBLIC_CONTROL_WORKER_SHA"
 CORE_TAG = "ci-worker-public-core-v2"
 CORE_RULE = "emo-ci-public-core-worker-v2"
 CORE_VARIABLE = "EMO_CI_PUBLIC_CORE_WORKER_SHA"
+SOURCE_TAG = "ci-worker-public-source-v3"
+SOURCE_RULE = "emo-ci-public-source-worker-v3"
+SOURCE_VARIABLE = "EMO_CI_PUBLIC_SOURCE_WORKER_SHA"
 ENV = "emo-product-source-readonly"
 C = "/repos/" + PUBLIC
 
@@ -23,7 +26,7 @@ def _optional(get, path):
         return None
 
 
-def prepare(gh, get, *, focus=False, core=False):
+def prepare(gh, get, *, focus=False, core=False, source=False):
     """Called only after controller.preflight, for owner workflow_dispatch on protected main."""
     need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "manual prepare only")
     need(os.environ["GITHUB_ACTOR_ID"] == "49879362"
@@ -35,6 +38,9 @@ def prepare(gh, get, *, focus=False, core=False):
     tag_name = "ci-worker-qt-focus-v3" if focus else CORE_TAG if core else TAG
     rule_name = "emo-ci-windows-qt-focus-v3" if focus else CORE_RULE if core else RULE
     variable = CORE_VARIABLE if core else VARIABLE
+    if source:
+        need(not focus and not core, "ambiguous Worker version")
+        tag_name, rule_name, variable = SOURCE_TAG, SOURCE_RULE, SOURCE_VARIABLE
     ref = "refs/tags/" + tag_name
     ref_url = C + "/git/ref/tags/" + tag_name
     variable_url = C + "/actions/variables/" + variable

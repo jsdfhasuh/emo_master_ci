@@ -47,6 +47,39 @@ class Binding(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.admit({**e, "SOURCE_DELIVERY": "", "RECEIPT_KEY": "f"*64}, run, ssh=True)
 
+    def test_source_only_upgrade_preserves_scope_and_pin(self):
+        def candidate(route, tag, *, missing=None, wrong_pin=False):
+            e, run = self.sample(route)
+            wire = dict(schema=2, source_repository=worker.PRODUCT_ID, source_run=31, source_attempt=2,
+                        source_event="pull_request", head="2"*40, base="3"*40, execution="4"*40,
+                        pr=73, route=route)
+            if route == "source":
+                wire.update(scope_before=None, scope_ref="refs/pull/73/merge")
+            if missing:
+                del wire[missing]
+            digest = hashlib.sha256(canonical([
+                run["workflow_id"], run["path"], tag, run["head_sha"], run["actor"]["id"], canonical(wire)
+            ]).encode()).hexdigest()
+            run.update(head_branch=tag, display_title="emo-ci-candidate-" + digest)
+            e.update(GITHUB_REF_NAME=tag, GITHUB_REF="refs/tags/" + tag, SOURCE_DELIVERY="",
+                     GITHUB_WORKFLOW_REF=f"{worker.PUBLIC}/{run['path']}@refs/tags/{tag}",
+                     WORKER_REQUEST=canonical(wire), RECEIPT_KEY=digest)
+            if wrong_pin:
+                e["PINNED_WORKER_SHA"] = "5"*40
+            return worker.admit(e, run, ssh=True)
+
+        v2, v3 = "ci-worker-public-core-v2", "ci-worker-public-source-v3"
+        self.assertEqual(candidate("web", v2), "4"*40)
+        for tag in (v2, v3):
+            self.assertEqual(candidate("source", tag), "4"*40)
+            for field in ("scope_before", "scope_ref"):
+                with self.assertRaises(ValueError):
+                    candidate("source", tag, missing=field)
+        with self.assertRaises(ValueError):
+            candidate("source", v3, wrong_pin=True)
+        with self.assertRaises(ValueError):
+            candidate("web", v3)
+
     def test_native_display_rejects_delivery_other_routes_and_pr(self):
         e, run = self.sample("display")
         with self.assertRaises(ValueError):
