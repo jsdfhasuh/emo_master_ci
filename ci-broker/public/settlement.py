@@ -113,7 +113,8 @@ def assess(api, claim):
             or (package and not SHA.fullmatch(claim["packager_sha"]))):
         raise ValueError("invalid settlement claim")
     expected = expected_jobs(route, event)
-    scoped = route == "source" and claim["worker_tag"] == "ci-worker-public-core-v2"
+    scoped = route == "source" and claim["worker_tag"] in (
+        "ci-worker-public-core-v2", "ci-worker-public-source-v3")
     if scoped:
         expected["Select source checks"] = ("Run original source selector",)
         expected["Source shard coverage"] += ("Verify source selection and shard outcomes",)
@@ -180,5 +181,7 @@ def assess(api, claim):
         if not _package(api, claim):
             return result("pending", "package_ciphertext_unconfirmed")
         return result("success", "build_and_ciphertext_metadata_verified")
+    if scoped and claim["worker_tag"] == "ci-worker-public-source-v3" and scope_only[0].get("conclusion") == "skipped":
+        return result("success", "full_source_verified")
     return result("success", "required_jobs_and_steps_verified")
 

@@ -105,6 +105,8 @@ def admit(e, run, *, ssh=False):
               "release-source": {"release_ref"}}
     require(isinstance(obj, dict) and type(obj.get("schema")) is int and obj.get("route") == route)
     schema = obj["schema"]
+    if tag == "ci-worker-public-source-v3":
+        require(ssh and schema == 2 and route == "source")
     if schema == 1:
         require(set(obj) == fields | extras.get(route, set()))
         number(obj["artifact_id"])
@@ -114,7 +116,8 @@ def admit(e, run, *, ssh=False):
         # there is no product-side Action runner or synthetic receipt artifact.
         require(ssh and schema == 2)
         direct = fields - {"artifact_id", "artifact_digest"} | {"source_repository", "source_event"}
-        scope = {"scope_ref", "scope_before"} if route == "source" and tag == "ci-worker-public-core-v2" else set()
+        scope = {"scope_ref", "scope_before"} if route == "source" and tag in (
+            "ci-worker-public-core-v2", "ci-worker-public-source-v3") else set()
         require(set(obj) == direct | extras.get(route, set()) | scope)
         if scope:
             require(isinstance(obj["scope_ref"], str) and len(obj["scope_ref"]) <= 260)
