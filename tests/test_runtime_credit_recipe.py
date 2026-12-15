@@ -11,7 +11,7 @@ class CreditContracts(unittest.TestCase):
     def test_capability_environment(self):
         env=recipe.child_environment({"GITHUB_RUN_ID":"25","GITHUB_RUN_ATTEMPT":"1","GITHUB_TOKEN":"x",
             "GITHUB_OUTPUT":"x","GITHUB_ENV":"x","GITHUB_STEP_SUMMARY":"x","ACTIONS_RUNTIME_TOKEN":"x",
-            "EMO_CI_TOKEN":"x","PYTHONPATH":"/secret","PATH":"tools"},Path("temp"),Path("product"))
+            "EMO_CI_TOKEN":"x","PYTHONPATH":"/secret","PATH":"tools"},Path("temp"),Path("product"),recipe.SOURCE)
         for k in ("GITHUB_TOKEN","GITHUB_OUTPUT","GITHUB_ENV","GITHUB_STEP_SUMMARY","ACTIONS_RUNTIME_TOKEN","EMO_CI_TOKEN","PYTHONPATH"):
             self.assertNotIn(k,env)
         self.assertEqual(env["GITHUB_SHA"],recipe.SOURCE)
