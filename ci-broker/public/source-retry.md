@@ -29,3 +29,31 @@ Public contract tests run without credentials in the PR. For offline tests of
 the protected controller, use the same pinned helper checkout as the control
 workflow in a private workspace and run
 `python3 -B ci-broker/public/test_retry_control.py`. Never stage that checkout.
+
+## Settle one existing Source result; no Worker dispatch
+
+After independent review use the *original product push* run ID only:
+`gh workflow run public-ci-control.yml -R jsdfhasuh/emo_master_ci --ref main -f operation=recover-source -f origin_run_id=ORIGINAL_PRODUCT_RUN_ID`.
+This owner-only operation bypasses neither the protected queue nor the ledger.
+It does not scan other events, create an admission, or launch product tests.
+
+* Ordinary handoff is limited to one reviewed, stopped legacy broker job. The
+  fingerprint binds the push, Worker and two immutable ledger changes. The
+  exact idle, unclaimed slot passes directly to a new guard by CAS. There is
+  no free interval, age-based takeover or recovery of other occupied slots.
+  A later main must still contain the original commit; only that commit is written.
+  An interrupted or rejected handoff never makes the archive eligible for an
+  ordinary sweep to post. A later sweep may only confirm an already posted
+  exact terminal receipt under its durable claim.
+* For a verified retry, uncertain delivery is read-only until an authenticated
+  pending receipt appears. A retained failure is **not** proof of non-delivery.
+  Only the original invocation can certify a request never entered POST or
+  was definitively rejected. Only that exact transition from the first
+  pending claim to blocked, checked against the prior sealed failure, permits
+  one manual second pending claim. It stays blocked until exact readback.
+  No response ambiguity, missing status or queue age permits a third attempt.
+* Require the independent terminal readback and original product status URL.
+  A successful Job, a frozen decision or a log of an attempted write isn't
+  a receipt. A newer case variant of the Source context supersedes an older
+  receipt but is not itself proof. Never clear a marker or change a ledger
+  member by hand.
