@@ -1,6 +1,8 @@
 """Read only GitHub evidence for the trusted public CI settlement controller."""
 
+from datetime import datetime
 import re
+from time import time
 
 REPO = "jsdfhasuh/emo_master_ci"
 REPO_ID = 1468905732
@@ -185,3 +187,153 @@ def assess(api, claim):
         return result("success", "full_source_verified")
     return result("success", "required_jobs_and_steps_verified")
 
+
+# A retry has its own evidence contract. A failed v3 run is not a successful
+# assess(), even if one of its sibling jobs produced a reusable manifest.
+LANES = {f"{platform}-{shard}": f"{platform} source ({shard}) / Python 3.10"
+         for platform in ("linux", "windows") for shard in ("runtime", "other")}
+SUMMARY = "Source shard coverage"
+SCOPE = "Select source checks"
+OUTCOMES = "Verify source selection and shard outcomes"
+COVERAGE = "Verify original partition and test coverage on both platforms"
+PROVENANCE = "Verify retry shard manifest provenance and archive digests"
+PYTHON = "Run actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+CONTROL = "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+TEST = "Run exact original Source shard"
+UPLOAD = "Upload required shard manifest only"
+
+
+class RetryRefused(ValueError):
+    """Fixed reasons only. Never render remote logs, wire data or URLs."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise RetryRefused(reason)
+
+
+def _step(job, name, *allowed):
+    steps = [s for s in job["steps"] if s["name"] == name]
+    require(len(steps) == 1 and steps[0]["status"] == "completed"
+            and steps[0]["conclusion"] in (allowed or ("success",)), "unverified step: " + name)
+    return steps[0]
+
+
+def _index(page, field):
+    rows = page[field]
+    by_name = {row["name"]: row for row in rows}
+    require(page["total_count"] == len(rows) == len(by_name) == len({r["id"] for r in rows})
+            and all(_id(r["id"]) for r in rows), "incomplete or duplicate " + field)
+    return by_name
+
+
+def _instant(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def _lines(log, step):
+    # GitHub records step boundaries with second resolution; do not accept
+    # markers from another step, script echoes, or a caller-supplied excerpt.
+    start, end = _instant(step["started_at"]), _instant(step["completed_at"]) + 1
+    for row in log.splitlines():
+        stamp, _, line = row.partition("Z ")
+        if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+", stamp) and start <= _instant(stamp+"Z") < end:
+            yield line
+
+
+def _shard(job, lane, claim, item, log):
+    windows = lane.startswith("windows-")
+    require(job["labels"] == ["windows-latest" if windows else "ubuntu-latest"], "unexpected Source runner")
+    for name in (CONTROL, CHECKOUT[0], PYTHON):
+        _step(job, name)
+    timed = job["conclusion"] == "timed_out"
+    failed = job["conclusion"] != "success"
+    require(not failed or job["conclusion"] in ("failure", "timed_out"), "not a test failure")
+    status = ("failure", "cancelled", "timed_out") if timed else ("failure",) if failed else ("success",)
+    step = _step(job, TEST, *status)
+    test = list(_lines(log, step))
+    markers = [line for line in test if line.startswith(("checked_product_sha=", "source_stage="))]
+    stages = ["dependencies"] + (["display", "verify-display"] if windows else []) + ["source"]
+    require(markers == ["checked_product_sha=" + claim["target_sha"]] + ["source_stage=" + s for s in stages],
+            "checkout, install, display or Source stage unconfirmed")
+    if failed:
+        tail = test[test.index("source_stage=source")+1:]
+        selected = any(re.search(r"collected \d+ items?.* / [1-9]\d* selected", line) for line in tail)
+        failure = any(re.match(r"^=+ [1-9]\d* failed(?:,| in )", line) for line in tail)
+        require(selected and (timed or failure), "no selected test failure or test-stage timeout")
+        if not timed or any(s["name"] == UPLOAD for s in job["steps"]):
+            _step(job, UPLOAD, "skipped")
+        return None
+    upload = _step(job, UPLOAD)
+    require(item is not None and item["expired"] is False
+            and _instant(item["expires_at"]) > time() and _id(item["size_in_bytes"])
+            and DIGEST.fullmatch(item["digest"]), "missing, expired or invalid manifest")
+    origin = item["workflow_run"]
+    require(origin["id"] == claim["worker_id"] and origin["head_sha"] == claim["worker_sha"]
+            and origin["head_branch"] == claim["worker_tag"]
+            and origin["repository_id"] == origin["head_repository_id"] == REPO_ID
+            and _instant(upload["started_at"]) <= _instant(item["created_at"]) <= _instant(upload["completed_at"]),
+            "manifest origin mismatch")
+    # Actions artifact metadata has no job_id. Require the exact upload's
+    # finalized ID and digest as well as the authenticated run-scoped listing.
+    report = [line for line in _lines(log, upload)
+              if line.startswith("SHA256 digest of uploaded artifact is ")
+              or line.startswith("Artifact source-shard-") and " successfully finalized. Artifact ID " in line]
+    require(report == ["SHA256 digest of uploaded artifact is " + item["digest"][7:],
+                       f"Artifact {item['name']} successfully finalized. Artifact ID {item['id']}"],
+            "manifest upload receipt mismatch")
+    return dict(job_id=job["id"], artifact_id=item["id"], digest=item["digest"])
+
+
+def source_evidence(api, claim, read_log, *, retry=None):
+    """Read both latest identity and attempt-specific Jobs. No product or artifact bytes."""
+    rid = claim["worker_id"]
+    root = f"{ACTIONS}/runs/{rid}"
+    run = api(root)
+    require(_matches(run, claim) and run["triggering_actor"]["id"] == claim["actor_id"]
+            and run["status"] == "completed" and run["run_attempt"] == 1, "Worker identity or attempt changed")
+    jobs = _index(api(root + "/attempts/1/jobs?per_page=100"), "jobs")
+    lanes = sorted(LANES) if retry is None else retry["failed"]
+    require(set(jobs) == {"ingress", SCOPE, SUMMARY} | {LANES[k] for k in lanes}
+            and all(j["run_id"] == rid and j["run_attempt"] == 1 and j["status"] == "completed"
+                    and j["head_sha"] == claim["worker_sha"] for j in jobs.values()), "unexpected Worker Jobs")
+    ingress, scope, summary = jobs["ingress"], jobs[SCOPE], jobs[SUMMARY]
+    require(ingress["conclusion"] == "success", "ingress failed")
+    _step(ingress, INGRESS[0])
+    if retry is None:
+        timed = any(jobs[LANES[k]]["conclusion"] == "timed_out" for k in lanes)
+        require((run["conclusion"] == "failure" or timed and run["conclusion"] == "timed_out")
+                and scope["conclusion"] == "success" and summary["conclusion"] == "failure",
+                "not a failed full Source run")
+        for name in ("Check out product selector and original tests", "Fetch native push base for multi-commit comparison",
+                     "Run original source selection tests", "Run original source selector"):
+            _step(scope, name)
+        _step(scope, "Confirm scope-only result", "skipped")
+        _step(summary, COVERAGE, "skipped")
+        gate = _step(summary, OUTCOMES, "failure")
+        reasons = [line for line in _lines(read_log(summary["id"]), gate)
+                   if line.startswith(("  SCOPE:", "  FULL:", "  SHARDS:"))]
+        require(reasons == ["  SCOPE: success", "  FULL: true", "  SHARDS: failure"],
+                "coverage not blocked solely by shard failure")
+    else:
+        require(run["conclusion"] == summary["conclusion"] == "success" and scope["conclusion"] == "skipped",
+                "retry or coverage failed")
+        for key in (OUTCOMES, CONTROL, PROVENANCE, COVERAGE):
+            _step(summary, key)
+    inventory = _index(api(root + "/artifacts?per_page=100"), "artifacts")
+    sources = {}
+    for lane in lanes:
+        job = jobs[LANES[lane]]
+        record = _shard(job, lane, claim, inventory.get("source-shard-1-" + lane), read_log(job["id"]))
+        if record is not None:
+            sources[lane] = record
+    require(set(inventory) == {"source-shard-1-" + k for k in sources}, "unexpected manifest set")
+    if retry is None:
+        require(0 < len(sources) < 4, "need one to three failed test shards")
+        return dict(worker_id=rid, worker_attempt=1, worker_sha=claim["worker_sha"],
+                    dispatch_key=claim["dispatch_key"], failed=sorted(set(LANES)-sources.keys()), reuse=sources)
+    combined = {**retry["reuse"], **sources}
+    require(set(sources) == set(lanes) and set(combined) == set(LANES)
+            and all(len({v[key] for v in combined.values()}) == 4 for key in ("job_id", "artifact_id")),
+            "missing or repeated coverage input")
+    return combined
