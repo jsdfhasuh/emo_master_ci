@@ -16,6 +16,51 @@ SOURCE_VARIABLE = "EMO_CI_PUBLIC_SOURCE_WORKER_SHA"
 ENV = "emo-product-source-readonly"
 C = "/repos/" + PUBLIC
 
+RETRY_TAG = "ci-worker-public-source-retry-v1"
+RETRY_RULE = "emo-ci-public-source-retry-worker-v1"
+RETRY_VARIABLE = "EMO_CI_PUBLIC_SOURCE_RETRY_WORKER_SHA"
+RETRY_PAUSED = "EMO_CI_SOURCE_RETRY_PAUSED"
+SOURCE_REVISION = "aa8b91626d50ffe0ed8bfad8d8eab60c9d67d2d8"
+
+# Reviewed v3 -> retry-v1 pair. No version inference from tag prefixes.
+# The execution and coverage scripts are byte-identical; changes to ingress,
+# dispatch matrix and archive handling require a new explicit review.
+RETRY_BLOBS = {
+    "scripts/run_product_source_v2.py": "e0efb58422d680464ad3a8851a071f8dec7b5ed2",
+    "scripts/ci_shard_summary.py": "90a300b327dc536ed7d319a1c951346e9cc48fa4",
+    ".github/workflows/dispatch-source-candidate.yml": "72e0a6ffc5855c30a098468c922aa6b543269e17",
+    "ci-source/bundle/controlled_worker.py": "824b0bc54348991eb8a2c49cf7167e4ddd582530",
+    "ci-source/bundle/source_retry.py": "b90253e4549f80d497006498c0d985ba691a7d70",
+}
+
+
+def reviewed_retry(get, pin):
+    for path, blob in RETRY_BLOBS.items():
+        need(get(f"{C}/contents/{path}?ref={sha(pin)}")["sha"] == blob, "unreviewed retry Worker bytes")
+
+
+def retry_pin(gh, get, *, admitting):
+    """Disable new admissions independently of the immutable reconciliation path."""
+    if admitting:
+        need(_optional(get, C + "/actions/variables/" + RETRY_PAUSED) is None, "Source retry paused")
+    rows = get(C + "/rulesets?includes_parents=true&per_page=100")
+    need(0 < len(rows) < 100, "incomplete retry rule inventory")
+    policies = get(f"{C}/environments/{ENV}/deployment-branch-policies?per_page=100")
+    need(policies["total_count"] == len(policies["branch_policies"]), "incomplete SSH policy inventory")
+    for tag, rule, variable in ((SOURCE_TAG, SOURCE_RULE, SOURCE_VARIABLE), (RETRY_TAG, RETRY_RULE, RETRY_VARIABLE)):
+        # exact_rules verifies full rule details; only fetch details for the two named policies.
+        candidates = [row for row in rows if row["name"] == rule]
+        need(len(candidates) == 1, "missing or ambiguous retry policy")
+        exact_rules(lambda path: candidates if "rulesets?" in path else get(path),
+                    PUBLIC, "tag", "refs/tags/" + tag, {"update", "deletion"})
+        pin = sha(get(C + "/actions/variables/" + variable)["value"])
+        need(gh.worker_tag(tag) == pin and any(p["type"] == "tag" and p["name"] == tag
+                                                for p in policies["branch_policies"]), "Worker not admitted")
+        if tag == SOURCE_TAG:
+            need(pin == SOURCE_REVISION, "unreviewed original Worker")
+    reviewed_retry(get, pin)
+    return pin
+
 
 def _optional(get, path):
     try:
@@ -26,7 +71,7 @@ def _optional(get, path):
         return None
 
 
-def prepare(gh, get, *, focus=False, core=False, source=False):
+def prepare(gh, get, *, focus=False, core=False, source=False, retry=False):
     """Called only after controller.preflight, for owner workflow_dispatch on protected main."""
     need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "manual prepare only")
     need(os.environ["GITHUB_ACTOR_ID"] == "49879362"
@@ -41,6 +86,12 @@ def prepare(gh, get, *, focus=False, core=False, source=False):
     if source:
         need(not focus and not core, "ambiguous Worker version")
         tag_name, rule_name, variable = SOURCE_TAG, SOURCE_RULE, SOURCE_VARIABLE
+    if retry:
+        need(not focus and not core and not source and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
+             "invalid retry deployment")
+        need(gh.worker_tag(SOURCE_TAG) == SOURCE_REVISION, "unreviewed Source predecessor")
+        reviewed_retry(get, pin)
+        tag_name, rule_name, variable = RETRY_TAG, RETRY_RULE, RETRY_VARIABLE
     ref = "refs/tags/" + tag_name
     ref_url = C + "/git/ref/tags/" + tag_name
     variable_url = C + "/actions/variables/" + variable

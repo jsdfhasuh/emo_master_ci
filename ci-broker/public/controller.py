@@ -6,7 +6,11 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 from secrets import token_hex
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import build_opener, Request
 import sys
 from time import time
 
@@ -24,17 +28,18 @@ from dispatch_once import ApprovedRequest, DispatchClaims, match_run, reconcile_
 from durable_claims import Ledger, State, bind_key
 from github_broker_transport import (
     GitHub, IDS, LEDGER, PRIVATE, PRODUCT, PUBLIC, Rejected, Refused,
-    StatusWriter, ident, need, sha,
+    NoRedirect, StatusWriter, ident, need, sha,
 )
 from github_state_store import StateStore
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
 from prepare_worker import CORE_TAG, CORE_VARIABLE, SOURCE_TAG, SOURCE_VARIABLE, TAG, VARIABLE, prepare
+from prepare_worker import RETRY_TAG, SOURCE_REVISION, retry_pin
 from release_event import release_validation
 from product_queue import clear, locators, marker, signal
 from native_source_scope import push_before
 from route_contexts import SUFFIX, context_for, matches
-from settlement import assess
+from settlement import RetryRefused, assess, require, source_evidence
 from terminal_policy import Generation, Observation, terminal
 from trusted_route import Bound
 
@@ -111,7 +116,8 @@ class DirectRequest(ApprovedRequest):
         need(self.workflow == pathinfo[2] and self.path == ".github/workflows/" + pathinfo[1]
              and self.actor == OWNER and (self.tag == TAG
                   or (self.tag == CORE_TAG and obj["route"] in {"source", "web"})
-                  or (self.tag == SOURCE_TAG and obj["route"] == "source")),
+                  or (self.tag in (SOURCE_TAG, RETRY_TAG) and obj["route"] == "source"))
+             and ((self.tag == RETRY_TAG) == ("retry" in obj)),
              "unapproved runner")
         sha(self.worker_sha)
         sha(obj["head"])
@@ -130,7 +136,14 @@ class Admissions(JournalStore):
             return JournalStore._encode(key, entry)
         b, r = entry.bound, entry.request
         obj = json.loads(r.wire)
-        need(journal_path(key) == journal_path((IDS[PRODUCT], b.run, b.attempt, b.route))
+        lane = RETRY_SLOT if r.tag == RETRY_TAG else b.route
+        if r.tag == RETRY_TAG:
+            need(b.inputs == (("controller_run", ident(dict(b.inputs)["controller_run"])),
+                              ("failure_status", ident(dict(b.inputs)["failure_status"])))
+                 and b.route == "source" and b.event == "push" and b.attempt == 1
+                 and b.contexts == ("emo-ci/source",) and b.ref == "refs/heads/main",
+                 "invalid retry admission")
+        need(journal_path(key) == journal_path((IDS[PRODUCT], b.run, b.attempt, lane))
              and (b.run, b.attempt, b.route, b.head, b.base, b.execute, b.pr, b.event) ==
              tuple(obj[k] for k in ("source_run", "source_attempt", "route", "head", "base",
                                     "execution", "pr", "source_event"))
@@ -309,11 +322,290 @@ def advance_source(gh, api, store, first, entry, observation, revision, state):
     return True
 
 
-def settle_existing(gh, api, store, journal, *, wanted=None):
-    for origin, attempt in locators(gh):
+RETRY_TITLE = "emo-ci-retry-source-"
+RETRY_SLOT = "source-retry"
+
+
+def job_log(job):
+    """Authenticated Jobs API, then a separate token-free signed download."""
+    client = build_opener(NoRedirect())
+    url = f"https://api.github.com{C}/actions/jobs/{ident(job)}/logs"
+    request = Request(url, headers={"Authorization": "Bearer " + os.environ["EMO_CI_TOKEN"],
+                                    "Accept": "application/vnd.github+json"})
+    try:
+        try:
+            with client.open(request, timeout=20):
+                raise ValueError("missing log redirect")
+        except HTTPError as response:
+            if response.code != 302:
+                raise
+            signed = response.headers["Location"]
+            response.close()
+        parts = urlsplit(signed)
+        need(parts.scheme == "https" and parts.netloc == parts.hostname and parts.query,
+             "invalid log redirect")
+        with client.open(signed, timeout=30) as stream:
+            raw = stream.read(16 * 1024**2 + 1)
+        need(0 < len(raw) <= 16 * 1024**2, "unexpected log size")
+        return raw.decode("utf-8-sig", errors="replace")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RetryRefused("Job log unavailable") from None
+
+
+def exact_retry_failure(writer, previous, state):
+    require(exact_failure(writer, previous, state), "not the original sealed Source failure")
+    rows = writer.gh.statuses(previous.check_sha)
+    latest = next((row for row in rows if row["context"] == previous.context), None)
+    require(latest and latest["state"] == "failure", "prior failure changed")
+    return ident(latest["id"])
+
+
+def retry_target(api, target):
+    current = api(P + "/branches/main")
+    route = route_since(api, "source")
+    require(current["protected"] is True and current["commit"]["sha"] == target
+            and route and route[0] == "public", "main changed or public Source disabled")
+    return route[1]
+
+
+def original_source(gh, api, store, journal, origin):
+    """Recover exactly the v3 main push, never the manual control run or a PR rerun."""
+    _, first = journal.read((IDS[PRODUCT], origin, 1, "source"))
+    require(first and isinstance(first.request, DirectRequest) and first.request.tag == SOURCE_TAG
+            and first.request.worker_sha == SOURCE_REVISION, "no reviewed original admission")
+    b = first.bound
+    target = sha(b.check)
+    since = retry_target(api, target)
+    native = gh.read_run(PRODUCT, origin)
+    path = ROUTES["source"][0]
+    workflow = api(P + "/actions/workflows/ci.yml")
+    require(native["id"] == origin and native["run_attempt"] == 1 and native["event"] == "push"
+            and native["repository"]["id"] == native["head_repository"]["id"] == IDS[PRODUCT]
+            and native["actor"]["id"] == native["triggering_actor"]["id"] == OWNER
+            and native["head_branch"] == "main" and native["head_sha"] == target
+            and native["path"] == workflow["path"] == path and native["workflow_id"] == workflow["id"]
+            and native["status"] == "completed" and native["conclusion"] == "skipped"
+            and datetime.fromisoformat(native["created_at"].replace("Z", "+00:00")) >= since,
+            "not an original public main Source push")
+    blob = api(f"{P}/contents/{path}?ref={target}")["sha"]
+    before = push_before(native, reviewed_title_contract=blob == SOURCE_TITLE_BLOB)
+    require(before and before not in ("0"*40, target) and b.ref == "refs/heads/main"
+            and b.contexts == ("emo-ci/source",) and b.worker_repository == IDS[PUBLIC]
+            and b.merge is b.pr is b.base is None and not b.inputs and b.packager_sha is None
+            and first.request.wire == canonical(dict(schema=2, source_repository=IDS[PRODUCT],
+                source_run=origin, source_attempt=1, source_event="push", head=target, base=None,
+                execution=target, pr=None, route="source", scope_ref=b.ref, scope_before=before)),
+            "original before, event or request mismatch")
+    key = first.request.identifier()
+    slot = DispatchClaims(store, target, target).slot(key)
+    _, held = store.read(slot)
+    require(held and held.owner == key[:48] and held.generation.worker_run, "no original dispatch receipt")
+    previous = Generation(key, target, target, b.contexts[0], 1, ident(held.generation.worker_run), 1)
+    require(held.generation == replace(previous, context=slot[1]), "original dispatch mismatch")
+    return first, previous
+
+
+def retry_request(first, evidence, pin):
+    wire = canonical(dict(json.loads(first.request.wire), retry=evidence))
+    return replace(first.request, tag=RETRY_TAG, worker_sha=pin, wire=wire)
+
+
+def retry_marker(entry):
+    return marker(ident(dict(entry.bound.inputs)["controller_run"]), 1)
+
+
+def retry_source(gh, api, store, journal, choices):
+    raw = choices.get("origin_run_id", "")
+    require(set(choices) <= {"origin_run_id", "operation", "route", "product_ref"}
+            and re.fullmatch("[1-9][0-9]{0,17}", raw or "") and not choices.get("route")
+            and choices.get("product_ref", "main") == "main", "provide only the original Source run ID")
+    origin = ident(int(raw))
+    control = ident(int(os.environ["GITHUB_RUN_ID"]))
+    require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+            and os.environ["GITHUB_ACTOR_ID"] == str(OWNER)
+            and os.environ["GITHUB_ACTOR"] == os.environ["GITHUB_TRIGGERING_ACTOR"]
+            and api(C + "/branches/main")["commit"]["sha"] == os.environ["GITHUB_SHA"],
+            "retry requires the original owner on current protected main")
+    run = gh.read_run(PUBLIC, control)
+    require(run["actor"]["id"] == run["triggering_actor"]["id"] == OWNER
+            and run["run_attempt"] == 1 and run["display_title"] == RETRY_TITLE + raw,
+            "unverified retry request")
+    slot = IDS[PRODUCT], origin, 1, RETRY_SLOT
+    revision, old = journal.read(slot)
+    if old:
+        key, b = old.request.identifier(), old.bound
+        _, dispatch = store.read(DispatchClaims(store, b.check, b.execute).slot(key))
+        if dispatch:
+            require(dispatch.owner == key[:48] and dispatch.generation.binding == key,
+                    "retry reservation conflict")
+            worker = dispatch.generation.worker_run
+            progress = "reserved; reconciliation only"
+            if worker:
+                current = gh.read_run(PUBLIC, worker)
+                require(match_run(current, old.request, key), "retry Worker changed")
+                progress = current["conclusion"] or current["status"]
+            print(f"Source retry already registered: worker={worker} progress={progress}")
+            return
+    try:
+        pin = retry_pin(gh, api, admitting=True)
+    except Refused:
+        raise RetryRefused("Source retry paused or reviewed Worker admission missing") from None
+    first, previous = original_source(gh, api, store, journal, origin)
+    writer = StatusWriter(gh, origin)
+    failure_id = exact_retry_failure(writer, previous, store.read(bind_key(previous))[1])
+    proof = source_evidence(api, public_claim(first, previous.worker_run), job_log)
+    request = retry_request(first, proof, pin)
+    b = replace(first.bound, worker_sha=pin, worker_ref="refs/tags/" + RETRY_TAG,
+                inputs=(("controller_run", control), ("failure_status", failure_id)))
+    if not old:
+        now = int(time())
+        proposed = Admission(b, request, now, now + 86400)
+        # Stable origin + lane, independent of repeated clicks or future policy changes.
+        if journal.cas(slot, revision, proposed, token_hex(24)):
+            old = proposed
+        else:
+            _, old = journal.read(slot)
+    require(old and old.request == request and replace(old.bound, inputs=b.inputs) == b
+            and dict(old.bound.inputs)["failure_status"] == failure_id,
+            "different retry already registered")
+    retry_target(api, b.check)
+    require(exact_retry_failure(writer, previous, store.read(bind_key(previous))[1]) == failure_id,
+            "prior receipt changed")
+    signal(gh, retry_marker(old))
+    print("Source retry:", ",".join(proof["failed"]), "reuse:", ",".join(sorted(proof["reuse"])), flush=True)
+    worker = send_once(gh, DispatchClaims(store, b.check, b.execute), request)
+    print(f"Source retry origin={origin}/1 worker={worker}: reserved once")
+
+
+def reconcile_success(gh, store, entry, generation):
+    """Seal an already sent exact terminal even after main moved. Never POST."""
+    writer = StatusWriter(gh, entry.bound.run)
+    key = bind_key(generation)
+    rev, state = store.read(key)
+    if not state or state.generation != generation or state.tries < 2:
+        return None
+    require(state.decision == ("success", "verified"), "retry decision changed")
+    if writer.read(generation, state.decision) != "exact":
+        return False
+    if state.phase != "sealed" or state.owner is not None:
+        if not store.cas(key, rev, replace(state, owner=None, phase="sealed"), token_hex(24)):
+            return False
+    _, final = store.read(key)
+    return (final and final.generation == generation and final.phase == "sealed" and final.owner is None
+            and final.decision == state.decision and writer.read(generation, final.decision) == "exact")
+
+
+def advance_retry(gh, api, store, previous, entry, generation):
+    """Only after verified dual-platform coverage; no substitution in the PR upgrade policy."""
+    key = bind_key(previous)
+    ledger = Ledger(store)
+    observation = Observation(generation, "success", "success", native_jobs=True)
+    decision = terminal(generation, generation, observation, now=int(time()), deadline=entry.deadline)
+    require(decision == ("success", "verified"), "retry has no successful decision")
+
+    class CheckedWriter(StatusWriter):
+        def post(self, g, result):
+            retry_target(api, g.check_sha)
+            require(self.read(g, result) == "own_pending", "pending receipt replaced")
+            super().post(g, result)
+
+    writer = CheckedWriter(gh, entry.bound.run)
+    rev, state = store.read(key)
+    if state and state.generation == previous:
+        retry_target(api, previous.check_sha)
+        require(exact_retry_failure(writer, previous, state) == dict(entry.bound.inputs)["failure_status"],
+                "original failure was replaced")
+        # Claim the one pending POST before I/O. A lost response or interrupted
+        # owner is never permission to resend; only an exact own-pending read
+        # can release the claim for the normal broker tick.
+        pending = State(generation, phase="uncertain", decision=decision, tries=1)
+        if not store.cas(key, rev, pending, token_hex(24)):
+            return False
+        retry_target(api, previous.check_sha)
+        require(exact_retry_failure(writer, previous, state) == dict(entry.bound.inputs)["failure_status"],
+                "original failure changed")
+        try:
+            StatusWriter(gh, entry.bound.run).post(generation, ("pending",))
+        except (DefiniteRejection, Refused):
+            pass
+        rev, state = store.read(key)
+    require(state and state.generation == generation and state.decision == decision, "other Source generation")
+    receipt = writer.read(generation, decision)
+    if state.owner is not None or state.tries != 1 or receipt != "own_pending":
+        return False
+    if state.phase == "uncertain":
+        if not store.cas(key, rev, replace(state, phase="idle"), token_hex(24)):
+            return False
+    elif state.phase != "idle":
+        return False
+    if tick(ledger, writer, key, generation, observation, now=int(time()), deadline=entry.deadline) != "sealed":
+        return False
+    return reconcile_success(gh, store, entry, generation)
+
+
+def settle_retry(gh, api, store, journal, native, origin, wanted):
+    """The authentic controller run is the queue locator, not another product attempt."""
+    _, entry = journal.read((IDS[PRODUCT], origin, 1, RETRY_SLOT))
+    require(entry and native["event"] == "workflow_dispatch" and native["head_branch"] == "main"
+            and native["actor"]["id"] == native["triggering_actor"]["id"] == OWNER
+            and native["run_attempt"] == 1 and marker(native["id"], 1) == retry_marker(entry),
+            "unbound retry locator")
+    request, b = entry.request, entry.bound
+    digest = request.identifier()
+    claims = DispatchClaims(store, b.check, b.execute)
+    _, held = store.read(claims.slot(digest))
+    if not held or not claims.held(digest):
+        return
+    worker = held.generation.worker_run or reconcile_run(gh, claims, request)
+    if not worker or wanted is not None and wanted != worker:
+        return
+    current = gh.read_run(PUBLIC, worker)
+    require(match_run(current, request, digest), "retry Worker identity changed")
+    if current["status"] != "completed":
+        print(f"Source retry worker={worker}: pending")
+        return
+    if current["conclusion"] != "success":
+        print(f"Source retry worker={worker}: did not pass; original failure retained")
+        clear(gh, retry_marker(entry))
+        return
+    generation = Generation(digest, b.check, b.execute, b.contexts[0], 2, worker, 1)
+    settled = reconcile_success(gh, store, entry, generation)
+    if settled is not None:
+        if settled:
+            print(f"Source retry worker={worker}: exact terminal recovered")
+            clear(gh, retry_marker(entry))
+        else:
+            print(f"Source retry worker={worker}: terminal unresolved; read back only")
+        return
+    pin = retry_pin(gh, api, admitting=False)
+    first, previous = original_source(gh, api, store, journal, origin)
+    proof = source_evidence(api, public_claim(first, previous.worker_run), job_log)
+    require(request == retry_request(first, proof, pin) and worker != previous.worker_run
+            and b == replace(first.bound, worker_sha=pin, worker_ref="refs/tags/" + RETRY_TAG,
+                             inputs=b.inputs), "retry receipt changed")
+    source_evidence(api, public_claim(entry, worker), job_log, retry=proof)
+    if advance_retry(gh, api, store, previous, entry, generation):
+        print(f"Source retry origin={origin}/1 worker={worker}: success read back")
+        clear(gh, retry_marker(entry))
+    else:
+        print(f"Source retry worker={worker}: unresolved status, read back only")
+
+
+def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
+    queue = locators(gh)
+    for origin, attempt in (reversed(queue) if retry_only else queue):
         try:
             native = live_origin(api, origin, attempt)
             if native is None:
+                continue
+            title = native.get("display_title", "")
+            if native["repository"]["id"] == IDS[PUBLIC] and title.startswith(RETRY_TITLE):
+                try:
+                    settle_retry(gh, api, store, journal, native, ident(int(title[len(RETRY_TITLE):])), wanted)
+                except RetryRefused as exc:
+                    print(f"Source retry kept: {exc}")
+                continue
+            if retry_only:
                 continue
             routes = ((PATHS.get(native["path"]),) if native["repository"]["id"] == IDS[PRODUCT]
                       else ROUTES)
@@ -487,16 +779,23 @@ def main():
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
             return
-        need(request_batch in ("", "core-v2", "source-v3"), "unsupported prepare input")
-        prepare(gh, api, core=request_batch == "core-v2", source=request_batch == "source-v3")
+        need(request_batch in ("", "core-v2", "source-v3", "source-retry-v1"), "unsupported prepare input")
+        prepare(gh, api, core=request_batch == "core-v2", source=request_batch == "source-v3",
+                retry=request_batch == "source-retry-v1")
         return
     store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
+    if event == "workflow_dispatch" and payload.get("inputs", {}).get("operation") == "retry-source":
+        retry_source(gh, api, store, journal, payload["inputs"])
+        return
     if event == "workflow_run":
         trigger = payload.get("workflow_run", {})
         allowed = {r[2] for r in ROUTES.values()}
         need(trigger.get("workflow_id") in allowed and trigger.get("repository", {}).get("id") == IDS[PUBLIC],
              "unrelated upstream completion")
-        settle_existing(gh, api, store, journal, wanted=ident(trigger["id"]))
+        retry_only = trigger.get("head_branch") == RETRY_TAG
+        settle_existing(gh, api, store, journal, wanted=ident(trigger["id"]), retry_only=retry_only)
+        if retry_only:
+            return
     else:
         settle_existing(gh, api, store, journal)
     choices = payload.get("inputs", {})
@@ -560,6 +859,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except RetryRefused as exc:
+        raise SystemExit(f"Source retry refused: {exc}") from None
     except (Refused, KeyError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"public_ci_control=refused ({type(exc).__name__})") from None
 

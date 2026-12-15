@@ -1,0 +1,31 @@
+# Protected main Source retry
+
+An owner may request one new Worker for an original, sealed main push failure.
+Use the native **product** Source run ID, not a public Worker ID. Do not use
+GitHub's “Re-run jobs” or edit a product commit to retry.
+
+1. Review the v3 → retry-v1 recipe pair, merge through the protected PR, then
+   run `gh workflow run public-ci-control.yml -R jsdfhasuh/emo_master_ci --ref main -f operation=prepare -f route=source-retry-v1`.
+   Check that the exact tag rules forbid update and deletion, the SSH environment
+   admits this tag, and the retry pin matches the reviewed merge. Never move v3.
+2. Check the current product main, original Source failure, live route and unexpired
+   sibling manifests. Request only that original run with
+   `gh workflow run public-ci-control.yml -R jsdfhasuh/emo_master_ci --ref main -f operation=retry-source -f origin_run_id=ORIGINAL_PRODUCT_RUN_ID`.
+   The owner, push, before, ledger binding, test phase, jobs and manifest receipts
+   are verified again before dispatch. The dispatcher derives the matrix.
+3. Check the Worker summary for all four sources, both coverage checks, and the
+   link back to the original failure. A successful Worker alone is insufficient:
+   verify the controller readback and the product commit's latest Source status.
+   The original failure stays in history. A second failure requires diagnosis.
+4. To stop new retries, create the public repository variable
+   `EMO_CI_SOURCE_RETRY_PAUSED` (presence pauses). Preserve the protected tag,
+   pin, SSH policy and controller while previously admitted work settles.
+   Undo only that pause to reopen. If rolling back code, drain and confirm
+   receipts first. Completion callbacks, scheduled scans and `operation=settle`
+   reconcile existing claims only; none authorizes another retry. If a POST is
+   uncertain, verify the original claimed run or status; never reset its claim.
+
+Public contract tests run without credentials in the PR. For offline tests of
+the protected controller, use the same pinned helper checkout as the control
+workflow in a private workspace and run
+`python3 -B ci-broker/public/test_retry_control.py`. Never stage that checkout.

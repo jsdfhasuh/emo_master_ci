@@ -19,6 +19,9 @@ PUBLIC = "jsdfhasuh/emo_master_ci"
 REPO_ID = 1468905732
 BROKER_ID = 1235125559
 PRODUCT_ID = 1343796337
+SOURCE_TAG = "ci-worker-public-source-v3"
+RETRY_TAG = "ci-worker-public-source-retry-v1"
+SOURCE_RUNNERS = {"linux": ("ubuntu-latest", 65), "windows": ("windows-latest", 95)}
 ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
     f"{osname}-{shard}" for osname in ("linux", "windows") for shard in ("runtime", "other"))),
     "windows-package": ("dispatch-windows-package-candidate.yml", {"designer-validation"}),
@@ -63,6 +66,42 @@ def load(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def source_matrix(obj):
+    lanes = obj["retry"]["failed"] if "retry" in obj else ROUTES["source"][1]
+    return {"include": [
+        dict(platform=platform, shard=shard, os=runner, job_timeout=minutes)
+        for shard in ("runtime", "other")
+        for platform, (runner, minutes) in SOURCE_RUNNERS.items()
+        if f"{platform}-{shard}" in lanes
+    ]}
+
+
+def check_retry(obj, e, workflow, path, actor):
+    original = dict(obj)
+    retry = original.pop("retry")
+    require(obj["source_event"] == "push" and obj["source_attempt"] == 1
+            and obj["scope_ref"] == "refs/heads/main" and digest(obj["scope_before"], 40) != obj["head"])
+    require(set(retry) == {"worker_id", "worker_attempt", "worker_sha", "dispatch_key", "failed", "reuse"}
+            and number(retry["worker_attempt"]) == 1 and number(retry["worker_id"]) != int(e["GITHUB_RUN_ID"])
+            and digest(retry["worker_sha"], 40) == e["PREVIOUS_SOURCE_SHA"])
+    # The v3 title binds the precise original product request, not just a Worker revision.
+    prior = [workflow, path, SOURCE_TAG, retry["worker_sha"], actor, canonical(original)]
+    require(digest(retry["dispatch_key"], 64) == hashlib.sha256(canonical(prior).encode("ascii")).hexdigest())
+    failed, reuse = retry["failed"], retry["reuse"]
+    lanes = ROUTES["source"][1]
+    require(isinstance(reuse, dict) and 0 < len(reuse) < len(lanes)
+            and set(reuse) < lanes and failed == sorted(lanes - set(reuse)))
+    for item in reuse.values():
+        require(set(item) == {"job_id", "artifact_id", "digest"}
+                and re.fullmatch(r"sha256:[a-f0-9]{64}", item["digest"]))
+    for field in ("job_id", "artifact_id"):
+        require(len({number(row[field]) for row in reuse.values()}) == len(reuse))
+
+
 def delivery(raw, lanes):
     data = load(raw)
     require(isinstance(data, dict) and set(data) == {"broker_run", "broker_attempt", "slots"})
@@ -105,7 +144,7 @@ def admit(e, run, *, ssh=False):
               "release-source": {"release_ref"}}
     require(isinstance(obj, dict) and type(obj.get("schema")) is int and obj.get("route") == route)
     schema = obj["schema"]
-    if tag == "ci-worker-public-source-v3":
+    if tag in (SOURCE_TAG, RETRY_TAG):
         require(ssh and schema == 2 and route == "source")
     if schema == 1:
         require(set(obj) == fields | extras.get(route, set()))
@@ -117,7 +156,9 @@ def admit(e, run, *, ssh=False):
         require(ssh and schema == 2)
         direct = fields - {"artifact_id", "artifact_digest"} | {"source_repository", "source_event"}
         scope = {"scope_ref", "scope_before"} if route == "source" and tag in (
-            "ci-worker-public-core-v2", "ci-worker-public-source-v3") else set()
+            "ci-worker-public-core-v2", SOURCE_TAG, RETRY_TAG) else set()
+        if tag == RETRY_TAG:
+            scope.add("retry")
         require(set(obj) == direct | extras.get(route, set()) | scope)
         if scope:
             require(isinstance(obj["scope_ref"], str) and len(obj["scope_ref"]) <= 260)
@@ -154,10 +195,11 @@ def admit(e, run, *, ssh=False):
             # The private broker independently resolves an allowed ref to execution.
             require(re.fullmatch(r"refs/(?:heads|tags)/[A-Za-z0-9][A-Za-z0-9_./-]*", ref)
                     and ".." not in ref and "//" not in ref and not ref.endswith((".", "/", ".lock")))
-    canonical = lambda value: json.dumps(value,sort_keys=True,ensure_ascii=True,separators=(",",":"))
     require(wire == canonical(obj))
     expected_key = hashlib.sha256(canonical([workflow,path,tag,sha,actor,wire]).encode("ascii")).hexdigest()
     require(hmac.compare_digest(digest(e["RECEIPT_KEY"],64),expected_key))
+    if tag == RETRY_TAG:
+        check_retry(obj, e, workflow, path, actor)
     return execution
 
 
@@ -174,11 +216,16 @@ def read_run(e):
 def main(cmd, e):
     if cmd in ("admit", "admit-ssh"):
         sha = admit(e, read_run(e), ssh=cmd == "admit-ssh")
+        obj = load(e["WORKER_REQUEST"])
+        if e["GITHUB_REF_NAME"] == RETRY_TAG:
+            from source_retry import verify_original
+            verify_original(e, obj["retry"])
         with open(e["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
-            obj = load(e["WORKER_REQUEST"])
             tag = obj.get("release_ref", "").removeprefix("refs/tags/")
             event = obj.get("source_event", "")
             out.write(f"execution_sha={sha}\nrelease_tag={tag}\nsource_event={event}\n")
+            if obj["route"] == "source":
+                out.write(f"source_matrix={canonical(source_matrix(obj))}\n")
         return
     if cmd == "cleanup-product":
         workspace = Path(e["GITHUB_WORKSPACE"]).resolve()

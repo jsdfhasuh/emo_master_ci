@@ -21,10 +21,11 @@ jobs:
     if: >-
       github.repository_id == '1468905732' &&
       startsWith(github.ref, 'refs/tags/ci-worker-') &&
-      ((github.ref == 'refs/tags/ci-worker-public-source-v3' && github.sha == vars.EMO_CI_PUBLIC_SOURCE_WORKER_SHA) ||
+      ((github.ref == 'refs/tags/ci-worker-public-source-retry-v1' && github.ref_protected && github.sha == vars.EMO_CI_PUBLIC_SOURCE_RETRY_WORKER_SHA) ||
+       (github.ref == 'refs/tags/ci-worker-public-source-v3' && github.sha == vars.EMO_CI_PUBLIC_SOURCE_WORKER_SHA) ||
        (github.ref == 'refs/tags/ci-worker-public-core-v2' && github.sha == vars.EMO_CI_PUBLIC_CORE_WORKER_SHA) ||
        (github.ref == 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA) ||
-       (github.ref != 'refs/tags/ci-worker-public-source-v3' &&
+       (github.ref != 'refs/tags/ci-worker-public-source-retry-v1' && github.ref != 'refs/tags/ci-worker-public-source-v3' &&
         github.ref != 'refs/tags/ci-worker-public-core-v2' && github.ref != 'refs/tags/ci-worker-public-control-v1' && github.sha == vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA)) &&
       github.actor_id == vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID &&
       github.run_attempt == '1'
@@ -35,6 +36,7 @@ jobs:
       actions: read
     outputs:
       execution_sha: ${{ steps.bind.outputs.execution_sha }}
+      source_matrix: ${{ steps.bind.outputs.source_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -53,7 +55,8 @@ jobs:
           RECEIPT_KEY: ${{ inputs.receipt_key }}
           WORKER_ROUTE: source
           BROKER_ACTOR_ID: ${{ vars.EMO_CI_CANDIDATE_BROKER_ACTOR_ID }}
-          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-source-v3' && vars.EMO_CI_PUBLIC_SOURCE_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-core-v2' && vars.EMO_CI_PUBLIC_CORE_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA }}
+          PINNED_WORKER_SHA: ${{ github.ref == 'refs/tags/ci-worker-public-source-retry-v1' && vars.EMO_CI_PUBLIC_SOURCE_RETRY_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-source-v3' && vars.EMO_CI_PUBLIC_SOURCE_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-core-v2' && vars.EMO_CI_PUBLIC_CORE_WORKER_SHA || github.ref == 'refs/tags/ci-worker-public-control-v1' && vars.EMO_CI_PUBLIC_CONTROL_WORKER_SHA || vars.EMO_CI_NATIVE_SOURCE_WORKER_SHA }}
+          PREVIOUS_SOURCE_SHA: ${{ vars.EMO_CI_PUBLIC_SOURCE_WORKER_SHA }}
           ACTUAL_WORKFLOW_SHA: ${{ github.workflow_sha }}
           PUB_RUN_READ_TOKEN: ${{ github.token }}
           PUBLIC_ACTIONS_READ_TOKEN: ${{ github.token }}
@@ -63,6 +66,7 @@ jobs:
   scope:
     name: Select source checks
     needs: ingress
+    if: github.ref != 'refs/tags/ci-worker-public-source-retry-v1'
     environment: emo-product-source-readonly
     permissions: {contents: read}
     runs-on: ubuntu-latest
@@ -118,7 +122,10 @@ jobs:
         run: echo 'The original selector did not require full Source checks.'
   source:
     needs: [ingress, scope]
-    if: needs.scope.outputs.run_full == 'true'
+    if: >-
+      needs.ingress.result == 'success' && !cancelled() &&
+      ((github.ref == 'refs/tags/ci-worker-public-source-retry-v1' && needs.scope.result == 'skipped') ||
+       (needs.scope.result == 'success' && needs.scope.outputs.run_full == 'true'))
     environment: emo-product-source-readonly
     permissions:
       contents: read
@@ -127,12 +134,7 @@ jobs:
     timeout-minutes: ${{ matrix.job_timeout }}
     strategy:
       fail-fast: false
-      matrix:
-        shard: [runtime, other]
-        platform: [linux, windows]
-        include:
-          - {platform: linux, os: ubuntu-latest, job_timeout: 65}
-          - {platform: windows, os: windows-latest, job_timeout: 95}
+      matrix: ${{ fromJSON(needs.ingress.outputs.source_matrix) }}
     env:
       EXPECTED_SOURCE_SHA: ${{ needs.ingress.outputs.execution_sha }}
       SOURCE_PLATFORM: ${{ matrix.platform }}
@@ -187,29 +189,48 @@ jobs:
     timeout-minutes: 4
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Verify source selection and shard outcomes
         env:
           SCOPE: ${{ needs.scope.result }}
           FULL: ${{ needs.scope.outputs.run_full }}
           SHARDS: ${{ needs.source.result }}
+          RETRY: ${{ github.ref == 'refs/tags/ci-worker-public-source-retry-v1' }}
         run: |
+          if test "$RETRY" = true; then
+            test "$SCOPE/$SHARDS" = skipped/success
+            exit
+          fi
           test "$SCOPE" = success
           case "$FULL/$SHARDS" in true/success|false/skipped) ;; *) exit 1 ;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: needs.scope.outputs.run_full == 'true'
+        if: needs.scope.outputs.run_full == 'true' || github.ref == 'refs/tags/ci-worker-public-source-retry-v1'
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          sparse-checkout: scripts/ci_shard_summary.py
+          sparse-checkout: |
+            /scripts/ci_shard_summary.py
+            /ci-source/bundle/
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         if: needs.scope.outputs.run_full == 'true'
         with:
           pattern: source-shard-${{ github.run_attempt }}-*
           path: shards
+      - name: Verify retry shard manifest provenance and archive digests
+        if: github.ref == 'refs/tags/ci-worker-public-source-retry-v1'
+        env:
+          PUB_RUN_READ_TOKEN: ${{ github.token }}
+          WORKER_REQUEST: ${{ inputs.request }}
+          RECEIPT_KEY: ${{ inputs.receipt_key }}
+        run: python3 -I ci-source/bundle/source_retry.py
       - name: Verify original partition and test coverage on both platforms
-        if: needs.scope.outputs.run_full == 'true'
+        if: needs.scope.outputs.run_full == 'true' || github.ref == 'refs/tags/ci-worker-public-source-retry-v1'
         run: |
-          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-linux-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-linux-other/ci-shard.json
-          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-windows-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-windows-other/ci-shard.json
+          status=0
+          echo '### Linux' >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-linux-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-linux-other/ci-shard.json || status=1
+          echo '### Windows' >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_shard_summary.py shards/source-shard-${{ github.run_attempt }}-windows-runtime/ci-shard.json shards/source-shard-${{ github.run_attempt }}-windows-other/ci-shard.json || status=1
+          exit "$status"
