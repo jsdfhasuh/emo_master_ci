@@ -1,7 +1,9 @@
 name: EmoMaster public CI control
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'retry-source' &&
-      format('emo-ci-retry-source-{0}', inputs.origin_run_id) || github.workflow }}
+      format('emo-ci-retry-source-{0}', inputs.origin_run_id) ||
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'recover-source' &&
+      format('emo-ci-recover-source-{0}', inputs.origin_run_id) || github.workflow }}
 on:
   workflow_run:
     workflows:
@@ -36,10 +38,10 @@ on:
     inputs:
       operation:
         type: choice
-        options: [settle, discover, dispatch, prepare, retry-source]
+        options: [settle, discover, dispatch, prepare, retry-source, recover-source]
         default: settle
       origin_run_id:
-        description: Original product main Source run ID (retry-source only)
+        description: Original product main Source run ID (retry-source or recover-source)
         type: string
       route:
         description: Dispatch route, or prepare target (including source-retry-v1)

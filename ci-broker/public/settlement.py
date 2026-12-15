@@ -285,7 +285,7 @@ def _shard(job, lane, claim, item, log):
     return dict(job_id=job["id"], artifact_id=item["id"], digest=item["digest"])
 
 
-def source_evidence(api, claim, read_log, *, retry=None):
+def source_evidence(api, claim, read_log, *, retry=None, full_success=False):
     """Read both latest identity and attempt-specific Jobs. No product or artifact bytes."""
     rid = claim["worker_id"]
     root = f"{ACTIONS}/runs/{rid}"
@@ -300,7 +300,13 @@ def source_evidence(api, claim, read_log, *, retry=None):
     ingress, scope, summary = jobs["ingress"], jobs[SCOPE], jobs[SUMMARY]
     require(ingress["conclusion"] == "success", "ingress failed")
     _step(ingress, INGRESS[0])
-    if retry is None:
+    if full_success:
+        require(retry is None and run["conclusion"] == scope["conclusion"] == summary["conclusion"] == "success",
+                "not an original full success")
+        _step(scope, "Confirm scope-only result", "skipped")
+        _step(summary, OUTCOMES)
+        _step(summary, COVERAGE)
+    elif retry is None:
         timed = any(jobs[LANES[k]]["conclusion"] == "timed_out" for k in lanes)
         require((run["conclusion"] == "failure" or timed and run["conclusion"] == "timed_out")
                 and scope["conclusion"] == "success" and summary["conclusion"] == "failure",
@@ -328,6 +334,9 @@ def source_evidence(api, claim, read_log, *, retry=None):
         if record is not None:
             sources[lane] = record
     require(set(inventory) == {"source-shard-1-" + k for k in sources}, "unexpected manifest set")
+    if full_success:
+        require(set(sources) == set(LANES), "original four shards not verified")
+        return sources
     if retry is None:
         require(0 < len(sources) < 4, "need one to three failed test shards")
         return dict(worker_id=rid, worker_attempt=1, worker_sha=claim["worker_sha"],

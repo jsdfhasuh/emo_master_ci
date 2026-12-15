@@ -23,20 +23,20 @@ sys.path.insert(0, str(HELPERS / "core"))
 
 from broker_tick import DefiniteRejection, tick
 from discovery import _merge, discover, manual
-from dispatch_diagnostics import source_refusal
+from dispatch_diagnostics import notice, source_refusal
 from dispatch_once import ApprovedRequest, DispatchClaims, match_run, reconcile_run, send_once
 from durable_claims import Ledger, State, bind_key
 from github_broker_transport import (
     GitHub, IDS, LEDGER, PRIVATE, PRODUCT, PUBLIC, Rejected, Refused,
-    NoRedirect, StatusWriter, ident, need, sha,
+    NoRedirect, StatusWriter as BrokerWriter, ident, need, sha,
 )
-from github_state_store import StateStore
+from settlement_guard import CONTROL_ID, Handoff, StatusStore, archive_fenced, archived_identity, stopped_acquirer
 from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
 from prepare_worker import CORE_TAG, CORE_VARIABLE, SOURCE_TAG, SOURCE_VARIABLE, TAG, VARIABLE, prepare
 from prepare_worker import RETRY_TAG, SOURCE_REVISION, retry_pin
 from release_event import release_validation
-from product_queue import clear, locators, marker, signal
+from product_queue import clear, held_name, locators, marker, present, signal
 from native_source_scope import push_before
 from route_contexts import SUFFIX, context_for, matches
 from settlement import RetryRefused, assess, require, source_evidence
@@ -103,6 +103,47 @@ def anchor():
             and any(isinstance(t, ast.Name) and t.id == "ANCHOR" for t in node.targets)]
     need(len(vals) == 1, "existing ledger anchor unavailable")
     return sha(vals[0])
+
+
+class StatusWriter(BrokerWriter):
+    """The formal Source context is case-insensitive on GitHub, not on the wire."""
+    def read(self, g, decision):
+        if g.context != "emo-ci/source":
+            return super().read(g, decision)
+        need(self.gh._authorized and g.context in self.gh._contexts, "unapproved status context")
+        expected = self._description(g, decision[0])
+        pending = self._description(g, "pending")
+        url = self.gh.target_url(g.worker_run, self.origin_run)
+        seen = set()
+        for page in range(1, 6):
+            rows = self.gh.statuses(g.check_sha, page)
+            for row in rows:
+                number = ident(row["id"])
+                if number in seen:
+                    return "ambiguous"
+                seen.add(number)
+                if row["context"].casefold() != g.context:
+                    continue
+                # A different spelling can supersede the exact context, but
+                # cannot itself be an authenticated broker receipt.
+                if row["context"] != g.context or row["creator"]["id"] != self.gh._writer_id or row["target_url"] != url:
+                    return "foreign"
+                if row["state"] == decision[0] and row["description"] == expected:
+                    return "exact"
+                if row["state"] == "pending" and row["description"] == pending:
+                    return "own_pending"
+                return "foreign"
+            if len(rows) < 100:
+                return "absent"
+        return "ambiguous"
+
+    def post(self, g, decision):
+        try:
+            super().post(g, decision)
+        except (DefiniteRejection, Refused) as exc:
+            notice("pending-write" if decision[0] == "pending" else "terminal-write",
+                   origin=self.origin_run, exc=exc)
+            raise
 
 
 class DirectRequest(ApprovedRequest):
@@ -180,7 +221,7 @@ def preflight(gh):
          and os.environ["GITHUB_REF_PROTECTED"] == "true", "control job is not protected main")
     run = api(f"{C}/actions/runs/{run_id}/attempts/{run_attempt}")
     need(run["repository"]["id"] == IDS[PUBLIC] and run["head_sha"] == rev
-         and run["event"] == event and run["path"] == WORKFLOW
+         and run["event"] == event and run["path"] == WORKFLOW and run["workflow_id"] == CONTROL_ID
          and run["head_branch"] == "main" and run["run_attempt"] == run_attempt,
          "unexpected control job identity")
     need(event != "workflow_dispatch" or run["actor"]["id"] == OWNER, "manual entry not owner")
@@ -322,6 +363,7 @@ def advance_source(gh, api, store, first, entry, observation, revision, state):
     return True
 
 
+RECOVER_TITLE = "emo-ci-recover-source-"
 RETRY_TITLE = "emo-ci-retry-source-"
 RETRY_SLOT = "source-retry"
 
@@ -354,10 +396,30 @@ def job_log(job):
 
 def exact_retry_failure(writer, previous, state):
     require(exact_failure(writer, previous, state), "not the original sealed Source failure")
+    receipt = failure_receipt(writer, previous)
+    require(receipt, "prior failure changed")
+    return receipt
+
+
+def failure_receipt(writer, previous, pending_for=None):
+    # Never combine the signature from one response with an ID from another.
     rows = writer.gh.statuses(previous.check_sha)
-    latest = next((row for row in rows if row["context"] == previous.context), None)
-    require(latest and latest["state"] == "failure", "prior failure changed")
-    return ident(latest["id"])
+    same = [r for r in rows if r["context"].casefold() == previous.context]
+    if pending_for is not None:
+        if not same:
+            return None
+        row = same.pop(0)
+        if not (row["context"] == previous.context and row["state"] == "pending"
+                and row["creator"]["id"] == OWNER and row["description"] == writer._description(pending_for, "pending")
+                and row["target_url"] == writer.gh.target_url(pending_for.worker_run, writer.origin_run)):
+            return None
+    latest = same[0] if len(rows) < 100 and len(same) == 1 else None
+    if (latest and latest["context"] == previous.context and latest["state"] == "failure"
+            and latest["creator"]["id"] == OWNER
+            and latest["target_url"] == writer.gh.target_url(previous.worker_run, writer.origin_run)
+            and latest["description"] == writer._description(previous, "failure")):
+        return ident(latest["id"])
+    return None
 
 
 def retry_target(api, target):
@@ -368,14 +430,28 @@ def retry_target(api, target):
     return route[1]
 
 
-def original_source(gh, api, store, journal, origin):
+def archive_target(api, target):
+    current = api(P + "/branches/main")
+    head = sha(current["commit"]["sha"])
+    route = route_since(api, "source")
+    require(current["protected"] is True and route and route[0] == "public",
+            "main changed or public Source disabled")
+    if head != target:
+        result = api(f"{P}/compare/{target}...{head}?per_page=1&page=2")
+        require(result["status"] == "ahead" and result["behind_by"] == 0
+                and result["merge_base_commit"]["sha"] == result["base_commit"]["sha"] == target,
+                "archive target no longer on protected main")
+    return route[1]
+
+
+def original_source(gh, api, store, journal, origin, *, archive=False):
     """Recover exactly the v3 main push, never the manual control run or a PR rerun."""
     _, first = journal.read((IDS[PRODUCT], origin, 1, "source"))
     require(first and isinstance(first.request, DirectRequest) and first.request.tag == SOURCE_TAG
             and first.request.worker_sha == SOURCE_REVISION, "no reviewed original admission")
     b = first.bound
     target = sha(b.check)
-    since = retry_target(api, target)
+    since = archive_target(api, target) if archive else retry_target(api, target)
     native = gh.read_run(PRODUCT, origin)
     path = ROUTES["source"][0]
     workflow = api(P + "/actions/workflows/ci.yml")
@@ -414,7 +490,7 @@ def retry_marker(entry):
     return marker(ident(dict(entry.bound.inputs)["controller_run"]), 1)
 
 
-def retry_source(gh, api, store, journal, choices):
+def manual_source(gh, api, choices, title):
     raw = choices.get("origin_run_id", "")
     require(set(choices) <= {"origin_run_id", "operation", "route", "product_ref"}
             and re.fullmatch("[1-9][0-9]{0,17}", raw or "") and not choices.get("route")
@@ -427,9 +503,14 @@ def retry_source(gh, api, store, journal, choices):
             and api(C + "/branches/main")["commit"]["sha"] == os.environ["GITHUB_SHA"],
             "retry requires the original owner on current protected main")
     run = gh.read_run(PUBLIC, control)
-    require(run["actor"]["id"] == run["triggering_actor"]["id"] == OWNER
-            and run["run_attempt"] == 1 and run["display_title"] == RETRY_TITLE + raw,
+    require(run["id"] == control and run["workflow_id"] == CONTROL_ID and run["actor"]["id"] == run["triggering_actor"]["id"] == OWNER
+            and run["run_attempt"] == 1 and run["display_title"] == title + raw,
             "unverified retry request")
+    return origin, control
+
+
+def retry_source(gh, api, store, journal, choices):
+    origin, control = manual_source(gh, api, choices, RETRY_TITLE)
     slot = IDS[PRODUCT], origin, 1, RETRY_SLOT
     revision, old = journal.read(slot)
     if old:
@@ -477,6 +558,100 @@ def retry_source(gh, api, store, journal, choices):
     print(f"Source retry origin={origin}/1 worker={worker}: reserved once")
 
 
+def recovery_live(api, run):
+    main = api(C + "/branches/main")
+    page = api(f"{C}/actions/workflows/{CONTROL_ID}/runs?status=in_progress&per_page=2")
+    require(main["protected"] is True and main["commit"]["sha"] == os.environ["GITHUB_SHA"]
+            and page["total_count"] == len(page["workflow_runs"]) == 1
+            and page["workflow_runs"][0]["id"] == run, "control execution no longer exclusive")
+
+
+def queued(gh, name):
+    require(present(gh, name) and not present(gh, held_name(name)), "not the active queue locator")
+
+
+def reconcile_archive(gh, store, origin, g):
+    """Recognize an already posted success. No acquire, claim or status POST."""
+    require(archived_identity(origin, g), "unverified archive identity")
+    name, key = marker(origin, 1), bind_key(g)
+    queued(gh, name)
+    rev, state = store.read(key)
+    sealed = State(g, "sealed", ("success", "verified"), 1)
+    writer = StatusWriter(gh, origin)
+    if state not in (sealed, replace(sealed, phase="uncertain")) or writer.read(g, sealed.decision) != "exact":
+        return False  # Never give another writer permission to POST or remove an owner.
+    if state != sealed:
+        require(store.cas(key, rev, sealed, token_hex(24)), "seal CAS conflict")
+    if store.read(key)[1] != sealed or writer.read(g, sealed.decision) != "exact":
+        return False
+    clear(gh, name)
+    print(f"existing origin={origin}/1 worker={g.worker_run}: success read back")
+    return True
+
+
+def recover_source(gh, api, store, journal, choices):
+    """Protected manual operation for exactly one origin. No discovery or dispatch."""
+    origin, control = manual_source(gh, api, choices, RECOVER_TITLE)
+    recovery_live(api, control)
+    _, entry = journal.read((IDS[PRODUCT], origin, 1, RETRY_SLOT))
+    if entry:
+        name = retry_marker(entry)
+        queued(gh, name)
+        run = ident(dict(entry.bound.inputs)["controller_run"])
+        native = gh.read_run(PUBLIC, run)
+        require(native["id"] == run and native["path"] == WORKFLOW and native["workflow_id"] == CONTROL_ID
+                and native["repository"]["id"] == IDS[PUBLIC] and native["status"] == "completed"
+                and native["display_title"] == RETRY_TITLE + str(origin), "unbound retry locator")
+        settle_retry(gh, api, store, journal, native, origin, None, recovery=control)
+        require(not present(gh, name), "status unresolved; readback only")
+        return
+
+    name = marker(origin, 1)
+    queued(gh, name)
+    retry_pin(gh, api, admitting=False)
+    first, g = original_source(gh, api, store, journal, origin, archive=True)
+    require(archived_identity(origin, g), "unverified archive identity")
+    claim = public_claim(first, g.worker_run)
+    require(assess(api, claim)["reason"] == "full_source_verified", "not a full Source success")
+    source_evidence(api, claim, job_log, full_success=True)
+    key = bind_key(g)
+    rev, state = store.read(key)
+    if not state or not state.owner or state != State(g, owner=state.owner):
+        require(reconcile_archive(gh, store, origin, g), "not a pristine acquisition")
+        return
+    changes = store.changes(key, rev, 3)
+    stopped_acquirer(api, job_log, WORKFLOW, OWNER, origin, changes, g)
+    require(store._read_at(key, changes[1]["sha"])[1] == State(g)
+            and store._read_at(key, sha(changes[1]["parents"][0]["sha"]))[1] is None
+            and store._read_at(key, changes[0]["sha"])[1] == state, "acquisition differs")
+    handoff = Handoff(store, rev, state)
+    decision = ("success", "verified")
+
+    class OriginalWriter(StatusWriter):
+        def available(self):
+            recovery_live(api, control)
+            queued(gh, name)
+            archive_target(api, g.check_sha)
+            rows = gh.statuses(g.check_sha)
+            require(len(rows) < 100 and not any(row["context"].casefold() == g.context for row in rows)
+                    and self.read(g, decision) == "absent", "original status not absent")
+
+        def post(self, expected, result):
+            self.available()
+            require(expected == g and result == decision and store.read(key)[1] ==
+                    State(g, "inflight", decision, 1, handoff.owner), "writer or revision changed")
+            super().post(expected, result)
+
+    writer = OriginalWriter(gh, origin)
+    writer.available()
+    observation = Observation(g, "success", "success", native_jobs=True)
+    result = tick(handoff, writer, key, g, observation, now=int(time()), deadline=first.deadline)
+    require(result == "sealed" and store.read(key)[1] == State(g, "sealed", decision, 1)
+            and writer.read(g, decision) == "exact", "original status not confirmed")
+    clear(gh, name)
+    print(f"existing origin={origin}/1 worker={g.worker_run}: success read back")
+
+
 def reconcile_success(gh, store, entry, generation):
     """Seal an already sent exact terminal even after main moved. Never POST."""
     writer = StatusWriter(gh, entry.bound.run)
@@ -484,66 +659,134 @@ def reconcile_success(gh, store, entry, generation):
     rev, state = store.read(key)
     if not state or state.generation != generation or state.tries < 2:
         return None
+    if state.tries == 2 and state.phase in ("blocked", "idle") and state.owner is None:
+        return None  # No durable terminal claim; check pending history instead.
     require(state.decision == ("success", "verified"), "retry decision changed")
     if writer.read(generation, state.decision) != "exact":
         return False
     if state.phase != "sealed" or state.owner is not None:
-        if not store.cas(key, rev, replace(state, owner=None, phase="sealed"), token_hex(24)):
-            return False
+        require(store.cas(key, rev, replace(state, owner=None, phase="sealed"), token_hex(24)),
+                "seal CAS conflict")
     _, final = store.read(key)
     return (final and final.generation == generation and final.phase == "sealed" and final.owner is None
             and final.decision == state.decision and writer.read(generation, final.decision) == "exact")
 
 
-def advance_retry(gh, api, store, previous, entry, generation):
-    """Only after verified dual-platform coverage; no substitution in the PR upgrade policy."""
-    key = bind_key(previous)
-    ledger = Ledger(store)
+def advance_retry(gh, api, store, previous, entry, generation, *, recovery=None):
+    """A missing pending receipt is never authority to repeat a POST."""
+    key, origin = bind_key(previous), entry.bound.run
     observation = Observation(generation, "success", "success", native_jobs=True)
     decision = terminal(generation, generation, observation, now=int(time()), deadline=entry.deadline)
     require(decision == ("success", "verified"), "retry has no successful decision")
+    failure_id = dict(entry.bound.inputs)["failure_status"]
+    pending = State(generation, "uncertain", decision, 1)
+    refused = replace(pending, phase="blocked")
+    second = replace(refused, tries=2)
 
     class CheckedWriter(StatusWriter):
         def post(self, g, result):
+            if recovery:
+                recovery_live(api, recovery)
+                queued(gh, retry_marker(entry))
             retry_target(api, g.check_sha)
-            require(self.read(g, result) == "own_pending", "pending receipt replaced")
+            require(self.read(g, result) == "own_pending" and failure_receipt(self, previous, g) == failure_id,
+                    "pending receipt replaced")
             super().post(g, result)
 
-    writer = CheckedWriter(gh, entry.bound.run)
+    writer = CheckedWriter(gh, origin)
+
+    def verify(original):
+        retry_target(api, previous.check_sha)
+        require(exact_retry_failure(writer, previous, original) == failure_id, "original failure changed")
+
+    def record_refusal(revision):
+        # Only this synchronous invocation knows the first POST was not entered
+        # or was definitively rejected. Never reconstruct this from an old failure.
+        require(store.cas(key, revision, refused, token_hex(24)), "pending CAS conflict")
+        notice("pending", origin=origin, reason="not-applied-manual-only")
+
     rev, state = store.read(key)
-    if state and state.generation == previous:
-        retry_target(api, previous.check_sha)
-        require(exact_retry_failure(writer, previous, state) == dict(entry.bound.inputs)["failure_status"],
-                "original failure was replaced")
-        # Claim the one pending POST before I/O. A lost response or interrupted
-        # owner is never permission to resend; only an exact own-pending read
-        # can release the claim for the normal broker tick.
-        pending = State(generation, phase="uncertain", decision=decision, tries=1)
-        if not store.cas(key, rev, pending, token_hex(24)):
-            return False
-        retry_target(api, previous.check_sha)
-        require(exact_retry_failure(writer, previous, state) == dict(entry.bound.inputs)["failure_status"],
-                "original failure changed")
+    if state and (state.generation == previous or state == refused):
+        original, claim = state, pending
+        if state == refused:
+            if not recovery:
+                notice("pending", origin=origin, reason="not-applied-manual-only")
+                return False
+            original = store.pending_history(key, rev, [refused, pending])
+            claim = second  # One more durable claim; never reusable.
+        elif recovery:
+            # Targeted recovery is not an alternate way to start normal work.
+            raise RetryRefused("no pending recovery claim")
+        verify(original)
+        nonce = token_hex(24)
         try:
-            StatusWriter(gh, entry.bound.run).post(generation, ("pending",))
-        except (DefiniteRejection, Refused):
-            pass
-        rev, state = store.read(key)
-    require(state and state.generation == generation and state.decision == decision, "other Source generation")
-    receipt = writer.read(generation, decision)
-    if state.owner is not None or state.tries != 1 or receipt != "own_pending":
-        return False
-    if state.phase == "uncertain":
-        if not store.cas(key, rev, replace(state, phase="idle"), token_hex(24)):
+            if not store.cas(key, rev, claim, nonce):
+                notice("pending-claim", origin=origin, reason="cas-conflict")
+                return False
+            confirmed, observed = store.read(key)
+        except Refused as exc:
+            notice("pending-claim", origin=origin, exc=exc)
+            if claim == pending:
+                adopted = store.own_unposted(key, rev, nonce, claim)
+                if adopted:
+                    record_refusal(adopted)
             return False
-    elif state.phase != "idle":
+        require(observed == claim, "pending CAS conflict")
+        try:
+            if recovery:
+                recovery_live(api, recovery)
+                queued(gh, retry_marker(entry))
+            verify(original)
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+            notice("pending-preflight", origin=origin, exc=exc)
+            if claim == pending:
+                record_refusal(confirmed)
+            return False
+        try:
+            StatusWriter(gh, origin).post(generation, ("pending",))
+        except DefiniteRejection:
+            if claim == pending:
+                record_refusal(confirmed)
+            return False
+        except Refused:
+            pass  # Transport logged above. Only a fresh receipt can advance.
+        rev, state = store.read(key)
+
+    require(state and state.generation == generation and state.decision == decision, "other Source generation")
+    if state.owner:
+        notice("pending", origin=origin, reason="owner-busy")
         return False
-    if tick(ledger, writer, key, generation, observation, now=int(time()), deadline=entry.deadline) != "sealed":
+    if state.tries == 2:
+        # An interrupted second pending may resume only by receipt, never by
+        # resending. Do not confuse an ordinary terminal claim with this case.
+        history = [second, refused, pending]
+        if state.phase == "idle":
+            history.insert(0, replace(second, phase="idle"))
+        require(state == history[0], "unexpected recovery claim")
+        store.pending_history(key, rev, history)
+    elif state not in (pending, replace(pending, phase="idle")):
+        return False
+    try:
+        receipt = writer.read(generation, decision)
+        if receipt != "own_pending" or failure_receipt(writer, previous, generation) != failure_id:
+            reason = "status-unconfirmed"
+            if receipt == "foreign" and failure_receipt(writer, previous) == failure_id:
+                reason = "original-failure-retained-no-resend"
+            notice("pending-readback", origin=origin, reason=reason)
+            return False
+    except (ValueError, KeyError, TypeError) as exc:
+        notice("pending-readback", origin=origin, exc=exc)
+        return False
+    if state.phase != "idle":
+        require(store.cas(key, rev, replace(state, phase="idle"), token_hex(24)), "pending CAS conflict")
+    result = tick(Ledger(store), writer, key, generation, observation, now=int(time()), deadline=entry.deadline)
+    if result != "sealed":
+        notice("terminal", reason="owner-busy" if result == "busy" else "status-unconfirmed", origin=origin)
         return False
     return reconcile_success(gh, store, entry, generation)
 
 
-def settle_retry(gh, api, store, journal, native, origin, wanted):
+def settle_retry(gh, api, store, journal, native, origin, wanted, *, recovery=None):
     """The authentic controller run is the queue locator, not another product attempt."""
     _, entry = journal.read((IDS[PRODUCT], origin, 1, RETRY_SLOT))
     require(entry and native["event"] == "workflow_dispatch" and native["head_branch"] == "main"
@@ -556,15 +799,21 @@ def settle_retry(gh, api, store, journal, native, origin, wanted):
     _, held = store.read(claims.slot(digest))
     if not held or not claims.held(digest):
         return
+    if recovery:
+        slot = claims.slot(digest)
+        require(held.generation.worker_run and held == State(Generation(
+                digest, b.check, b.execute, slot[1], 1, held.generation.worker_run, 1), owner=digest[:48]),
+                "no bound retry Worker")
     worker = held.generation.worker_run or reconcile_run(gh, claims, request)
     if not worker or wanted is not None and wanted != worker:
         return
     current = gh.read_run(PUBLIC, worker)
-    require(match_run(current, request, digest), "retry Worker identity changed")
+    require(current["id"] == worker and match_run(current, request, digest), "retry Worker identity changed")
     if current["status"] != "completed":
         print(f"Source retry worker={worker}: pending")
         return
     if current["conclusion"] != "success":
+        require(not recovery, "no successful retry to recover")
         print(f"Source retry worker={worker}: did not pass; original failure retained")
         clear(gh, retry_marker(entry))
         return
@@ -575,7 +824,7 @@ def settle_retry(gh, api, store, journal, native, origin, wanted):
             print(f"Source retry worker={worker}: exact terminal recovered")
             clear(gh, retry_marker(entry))
         else:
-            print(f"Source retry worker={worker}: terminal unresolved; read back only")
+            notice("terminal-readback", origin=origin, reason="status-unconfirmed")
         return
     pin = retry_pin(gh, api, admitting=False)
     first, previous = original_source(gh, api, store, journal, origin)
@@ -584,11 +833,11 @@ def settle_retry(gh, api, store, journal, native, origin, wanted):
             and b == replace(first.bound, worker_sha=pin, worker_ref="refs/tags/" + RETRY_TAG,
                              inputs=b.inputs), "retry receipt changed")
     source_evidence(api, public_claim(entry, worker), job_log, retry=proof)
-    if advance_retry(gh, api, store, previous, entry, generation):
+    if advance_retry(gh, api, store, previous, entry, generation, recovery=recovery):
         print(f"Source retry origin={origin}/1 worker={worker}: success read back")
         clear(gh, retry_marker(entry))
     else:
-        print(f"Source retry worker={worker}: unresolved status, read back only")
+        print(f"Source retry worker={worker}: unresolved; no automatic resend")
 
 
 def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
@@ -603,7 +852,7 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                 try:
                     settle_retry(gh, api, store, journal, native, ident(int(title[len(RETRY_TITLE):])), wanted)
                 except RetryRefused as exc:
-                    print(f"Source retry kept: {exc}")
+                    notice("retry", origin=origin, exc=exc)
                 continue
             if retry_only:
                 continue
@@ -616,12 +865,15 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                 if not entry:
                     continue
                 b, request = entry.bound, entry.request
+                archive = route == "source" and archive_fenced(origin, b.check)
                 claims = DispatchClaims(store, b.check, b.execute)
                 key = request.identifier()
                 _, dispatch = store.read(claims.slot(key))
                 if not dispatch or not claims.held(key):
                     continue
                 worker = dispatch.generation.worker_run
+                if archive and not worker:
+                    continue  # Never rebind the reviewed archive's Worker.
                 if not worker:
                     # Read-only recovery of an already-held dispatch, never a new POST.
                     worker = reconcile_run(gh, claims, request)
@@ -629,13 +881,24 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                     continue
                 report = assess(api, public_claim(entry, worker))
                 if report["state"] not in ("success", "failure"):
-                    print(f"existing origin={origin}/{attempt}: waiting or unverifiable")
+                    reason = report["reason"]
+                    notice("worker", origin=origin, reason=reason if reason in (
+                        "worker_identity_unconfirmed", "worker_not_completed", "worker_jobs_unconfirmed",
+                        "worker_result_unconfirmed") else "unverified-evidence")
                     continue
                 if not (len(b.contexts) == 1 and matches(route, b.contexts[0]) and
                         (isinstance(request, DirectRequest) or b.contexts == (context_for(route, public=False),))):
                     continue  # Historical schema-1 admissions never gain formal write permission.
                 rerun = prior_source(journal, b, request)
                 generation = Generation(key, b.check, b.execute, b.contexts[0], 2 if rerun else 1, worker, 1)
+                if archive:
+                    if (native["repository"]["id"] != IDS[PRODUCT] or native["event"] != "push" or attempt != 1
+                            or b.run != origin or b.ref != "refs/heads/main" or native["head_sha"] != b.check
+                            or not isinstance(request, DirectRequest) or request.tag != SOURCE_TAG
+                            or request.worker_sha != SOURCE_REVISION or report["reason"] != "full_source_verified"
+                            or not reconcile_archive(gh, store, origin, generation)):
+                        notice("archive", origin=origin, reason="protected-readback-only")
+                    continue
                 observation = Observation(generation, report["state"], report["state"], native_jobs=True)
                 gkey = bind_key(generation)
                 ledger = Ledger(store)
@@ -650,13 +913,18 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                     continue  # Never replace another generation in a migration sweep.
                 result = tick(ledger, StatusWriter(gh, origin), gkey, generation, observation,
                               now=int(time()), deadline=entry.deadline)
+                if result != "sealed":
+                    notice("terminal", origin=origin, reason="owner-busy" if result == "busy" else "status-unconfirmed")
+                    continue
                 _, final = store.read(gkey)
-                if (result == "sealed" and final.generation == generation
-                    and StatusWriter(gh, origin).read(generation, final.decision) == "exact"):
+                if (final and final.generation == generation and final.owner is None and final.phase == "sealed"
+                        and StatusWriter(gh, origin).read(generation, final.decision) == "exact"):
                     print(f"existing origin={origin}/{attempt} worker={worker}: {final.decision[0]} read back")
                     clear(gh, marker(origin, attempt))
-        except (Refused, KeyError, ValueError, RuntimeError) as exc:
-            print(f"existing origin={origin}/{attempt}: kept ({type(exc).__name__})")
+                else:
+                    notice("terminal-readback", origin=origin, reason="status-unconfirmed")
+        except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:
+            notice("settlement", origin=origin, exc=exc)
 
 
 def fresh_worker(api, route):
@@ -681,6 +949,8 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
     route = item["route"]
     origin = item["product_origin_id"]
     attempt = item["product_origin_attempt"]
+    if route == "source" and archive_fenced(origin, item["target_sha"]):
+        return  # The historical archive can only reuse its reviewed Worker.
     slot = IDS[PRODUCT], origin, attempt, route
     rev, old = journal.read(slot)
     tag = old.request.tag if old is not None else fresh_worker(api, route)
@@ -783,7 +1053,10 @@ def main():
         prepare(gh, api, core=request_batch == "core-v2", source=request_batch == "source-v3",
                 retry=request_batch == "source-retry-v1")
         return
-    store, journal = StateStore(gh, anchor()), Admissions(gh, anchor())
+    store, journal = StatusStore(gh, anchor()), Admissions(gh, anchor())
+    if event == "workflow_dispatch" and payload.get("inputs", {}).get("operation") == "recover-source":
+        recover_source(gh, api, store, journal, payload["inputs"])
+        return
     if event == "workflow_dispatch" and payload.get("inputs", {}).get("operation") == "retry-source":
         retry_source(gh, api, store, journal, payload["inputs"])
         return
@@ -859,8 +1132,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except RetryRefused as exc:
-        raise SystemExit(f"Source retry refused: {exc}") from None
-    except (Refused, KeyError, ValueError, RuntimeError) as exc:
-        raise SystemExit(f"public_ci_control=refused ({type(exc).__name__})") from None
-
+    except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:
+        notice("controller", exc=exc)
+        raise SystemExit("public_ci_control=refused") from None
