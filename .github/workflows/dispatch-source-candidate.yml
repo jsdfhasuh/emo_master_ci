@@ -44,8 +44,6 @@ jobs:
           path: controller
           persist-credentials: false
           sparse-checkout: |
-            scripts/ci_cutover
-            .github/ci-cutover
             ci-source/bundle
       - name: Verify broker request and exact product event
         id: bind

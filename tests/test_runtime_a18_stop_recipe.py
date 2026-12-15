@@ -14,7 +14,7 @@ class IndependentDiagnostics(unittest.TestCase):
         for runner in (a18,stop):
             env=runner.child_environment(dict(GITHUB_RUN_ID="200",GITHUB_RUN_ATTEMPT="2",
                  EMO_CI_TOKEN="private",GITHUB_OUTPUT="private",ACTIONS_RUNTIME_TOKEN="private"),
-                 Path("temp"),Path("product"))
+                 Path("temp"),Path("product"),runner.SOURCE)
             self.assertEqual(env["QT_QPA_PLATFORM"],"offscreen")
             self.assertEqual(env["GITHUB_SHA"],runner.SOURCE)
             self.assertFalse({"EMO_CI_TOKEN","GITHUB_OUTPUT","ACTIONS_RUNTIME_TOKEN"} & env.keys())
