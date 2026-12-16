@@ -40,7 +40,7 @@ class StatusStore(StateStore):
         except Refused as exc:
             # A stale GET of precisely the old ref: one more read of the SAME
             # candidate. No second PATCH, no inference from equivalent contents.
-            if key[1] != "emo-ci/source" or str(exc) != (
+            if (key[1] != "emo-ci/source" and not key[1].startswith("emo-ci-shadow/dispatch/")) or str(exc) != (
                     f"unconfirmed ledger CAS parent={expected} candidate={commit} observed={expected}"):
                 raise
             sleep(1)
