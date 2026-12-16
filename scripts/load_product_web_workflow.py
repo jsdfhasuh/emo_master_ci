@@ -7,9 +7,10 @@ import subprocess
 
 import yaml
 
+from web_workflow_identity import allowed_web_blobs
+
 WORKFLOW = Path(".github/workflows/web-panel-ci.yml")
 PRODUCT_SHA = "21b324602842c24001f1c29b6b469efabf23728e"
-WORKFLOW_BLOB = "ef1c2ee03cc391475816d5309ad44a5b12cf6448"
 PROFILES = {
     "web-panel": (["ubuntu-latest", "windows-latest"], 23),
     "product-runtime": (["windows-latest"], 7),
@@ -34,7 +35,7 @@ def load_recipe(product):
         raise ValueError("unexpected product SHA")
     raw = read("show", f"HEAD:{WORKFLOW.as_posix()}")
     header = f"blob {len(raw)}\0".encode()
-    if sha1(header + raw).hexdigest() not in (WORKFLOW_BLOB, "1b549348647ecb72d26dcaa8008325a1caa55d8e", "54f2c370a067eecb34eba1fb5a330fb4cccc0cc0", "fece715ed9927bf8ce366e5ac9eeb871694bb65a", "991d7d4ceb9467b7ba58013172c361e37e0edf51", "39191cb5ac7095a4fb97b77692152866606bbc55"):
+    if sha1(header + raw).hexdigest() not in allowed_web_blobs(os.environ.get("GITHUB_REF")):
         raise ValueError("unreviewed product Web workflow")
     return parse_recipe(raw)
 

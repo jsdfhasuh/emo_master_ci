@@ -79,6 +79,12 @@ class Binding(unittest.TestCase):
             candidate("source", v3, wrong_pin=True)
         with self.assertRaises(ValueError):
             candidate("web", v3)
+        sdk114 = worker.WEB_SDK114_TAG
+        self.assertEqual(candidate("web", sdk114), "4"*40)
+        with self.assertRaises(ValueError):
+            candidate("web", sdk114, wrong_pin=True)
+        with self.assertRaises(ValueError):
+            candidate("source", sdk114)
 
     def test_native_display_rejects_delivery_other_routes_and_pr(self):
         e, run = self.sample("display")

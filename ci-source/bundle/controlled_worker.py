@@ -20,6 +20,7 @@ REPO_ID = 1468905732
 BROKER_ID = 1235125559
 PRODUCT_ID = 1343796337
 SOURCE_TAG = "ci-worker-public-source-v3"
+WEB_SDK114_TAG = "ci-worker-public-web-sdk114-v1"
 RETRY_TAG = "ci-worker-public-source-retry-v1"
 SOURCE_RUNNERS = {"linux": ("ubuntu-latest", 65), "windows": ("windows-latest", 95)}
 ROUTES = {"source": ("dispatch-source-candidate.yml", frozenset(
@@ -146,6 +147,8 @@ def admit(e, run, *, ssh=False):
     schema = obj["schema"]
     if tag in (SOURCE_TAG, RETRY_TAG):
         require(ssh and schema == 2 and route == "source")
+    if tag == WEB_SDK114_TAG:
+        require(ssh and schema == 2 and route == "web")
     if schema == 1:
         require(set(obj) == fields | extras.get(route, set()))
         number(obj["artifact_id"])
