@@ -6,6 +6,8 @@ _PHASES = (
     (("dispatch_once", "record"), "worker-binding"),
     (("github_state_store", "_confirmed"), "reservation-readback"),
     (("dispatch_once", "reserve"), "reservation"),
+    (("source_dispatch", "reserve"), "reservation"),
+    (("source_dispatch", "begin"), "send-claim"),
     (("github_broker_transport", "read_run"), "worker-receipt-read"),
     (("github_broker_transport", "read_workflow"), "workflow-read"),
     (("github_broker_transport", "worker_tag"), "worker-tag-read"),
@@ -105,10 +107,12 @@ def control_refusal(exc, stage="controller"):
     return f" stage={stage} reason={reason}" + (f" http={http[1]}" if http else "")
 
 
-def notice(stage, *, reason=None, exc=None, origin=None):
+def notice(stage, *, reason=None, exc=None, origin=None, worker=None):
     run = os.environ.get("GITHUB_RUN_ID", "")
     run = run if re.fullmatch("[1-9][0-9]{0,17}", run) else "unknown"
     source = f" origin={origin}" if type(origin) is int else ""
+    if type(worker) is int:
+        source += f" worker={worker}"
     detail = control_refusal(exc, stage) if exc is not None else f" stage={stage} reason={reason}"
     if exc is not None and "stage=__exit__ " in detail and exc.__context__ is not None:
         detail += " prior:" + control_refusal(exc.__context__, "body")

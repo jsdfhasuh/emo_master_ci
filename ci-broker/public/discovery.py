@@ -135,6 +135,7 @@ def discover(
     created_since: str,
     actors: Iterable[str],
     page_limit: int = 10,
+    scan=None,
 ) -> list[dict]:
     """Discover native trigger-filtered requests beginning at an explicit cutover.
 
@@ -157,9 +158,15 @@ def discover(
     for route, (workflow_id, workflow_path) in workflows.items():
         if not _int(workflow_id) or not workflow_path.startswith(".github/workflows/"):
             raise ValueError("invalid registered product workflow")
-        for page in range(1, page_limit + 1):
+        # The protected transport caps responses at 1 MiB. Keep the
+        # original scan window but use smaller metadata pages in production.
+        size = 50 if scan else 100
+        candidates = {}
+        for page in range(1, page_limit * (100 // size) + 1):
+            if scan and scan.expired("native-page"):
+                return []
             query = urlencode({
-                "created": f">={created_since}", "per_page": 100, "page": page,
+                "created": f">={created_since}", "per_page": size, "page": page,
             })
             response = api(f"{REPO}/actions/workflows/{workflow_id}/runs?{query}")
             runs = response["workflow_runs"]
@@ -182,30 +189,39 @@ def discover(
                     or run.get("triggering_actor", {}).get("login", "").casefold() not in allowed
                 ):
                     continue
-                if (ident, attempt, route) in requests:
-                    continue
-                if route == "release-source":
-                    if event != "push" or not RELEASE.fullmatch(ref) or _resolve_tag(api, ref) != head:
-                        continue
-                    record = _request(route, event, f"refs/tags/{ref}", head, head, None, None, ident, attempt)
-                elif event == "push" and route not in NO_PUSH_ROUTES:
-                    record = _request(route, event, f"refs/heads/{ref}", head, head, None, None, ident, attempt)
-                elif event == "pull_request" and route in PR_ROUTES:
-                    binding = _merge(api, run, repo_id)
-                    if binding is None:
-                        continue
-                    number, pr_head, base, merge = binding
-                    record = _request(
-                        route, event, f"refs/pull/{number}/merge",
-                        merge, pr_head, base, number, ident, attempt,
-                    )
-                else:
-                    continue
-                requests[ident, attempt, route] = record
-            if len(runs) < 100 or response.get("total_count", 0) == len(runs) + (page - 1) * 100:
+                if ((event == "push" and route not in NO_PUSH_ROUTES)
+                        or (event == "pull_request" and route in PR_ROUTES)):
+                    candidates.setdefault((ident, attempt), run)
+            if len(runs) < size or response.get("total_count", 0) == page * size:
                 break
         else:
             raise RuntimeError("product discovery window exceeds page limit")
+        # Filter prior admissions before opening historical PRs. The selected
+        # requests still pass the same live merge-parent and tag checks.
+        selected = scan.select(repo_id, route, candidates) if scan else candidates.values()
+        for run in selected:
+            if scan and scan.expired("native-binding"):
+                break
+            event, ident, attempt = run["event"], run["id"], run["run_attempt"]
+            head, ref = run["head_sha"], run["head_branch"]
+            if route == "release-source":
+                if event != "push" or not RELEASE.fullmatch(ref) or _resolve_tag(api, ref) != head:
+                    continue
+                record = _request(route, event, f"refs/tags/{ref}", head, head, None, None, ident, attempt)
+            elif event == "push" and route not in NO_PUSH_ROUTES:
+                record = _request(route, event, f"refs/heads/{ref}", head, head, None, None, ident, attempt)
+            elif event == "pull_request" and route in PR_ROUTES:
+                binding = _merge(api, run, repo_id)
+                if binding is None:
+                    continue
+                number, pr_head, base, merge = binding
+                record = _request(
+                    route, event, f"refs/pull/{number}/merge",
+                    merge, pr_head, base, number, ident, attempt,
+                )
+            else:
+                continue
+            requests[ident, attempt, route] = record
     return list(requests.values())
 
 

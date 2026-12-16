@@ -3,6 +3,7 @@ import ast
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from hashlib import sha256
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, Request
 import sys
-from time import time
+from time import monotonic, time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -39,7 +40,9 @@ from release_event import release_validation
 from product_queue import clear, held_name, locators, marker, present, signal
 from native_source_scope import push_before
 from route_contexts import SUFFIX, context_for, matches
+from scan_budget import Scan
 from settlement import RetryRefused, assess, require, source_evidence
+from source_dispatch import resumable, send_source
 from terminal_policy import Generation, Observation, terminal
 from trusted_route import Bound
 
@@ -444,7 +447,7 @@ def archive_target(api, target):
     return route[1]
 
 
-def original_source(gh, api, store, journal, origin, *, archive=False):
+def admitted_source(gh, api, journal, origin, *, archive=False, unsent=False):
     """Recover exactly the v3 main push, never the manual control run or a PR rerun."""
     _, first = journal.read((IDS[PRODUCT], origin, 1, "source"))
     require(first and isinstance(first.request, DirectRequest) and first.request.tag == SOURCE_TAG
@@ -465,13 +468,21 @@ def original_source(gh, api, store, journal, origin, *, archive=False):
             "not an original public main Source push")
     blob = api(f"{P}/contents/{path}?ref={target}")["sha"]
     before = push_before(native, reviewed_title_contract=blob == SOURCE_TITLE_BLOB)
-    require(before and before not in ("0"*40, target) and b.ref == "refs/heads/main"
+    # Unreviewed ci.yml means full scope on both discovery and a proven
+    # unsent continuation. A shard retry still needs its original push base.
+    require((before is not None or unsent) and before not in ("0"*40, target) and b.ref == "refs/heads/main"
             and b.contexts == ("emo-ci/source",) and b.worker_repository == IDS[PUBLIC]
             and b.merge is b.pr is b.base is None and not b.inputs and b.packager_sha is None
             and first.request.wire == canonical(dict(schema=2, source_repository=IDS[PRODUCT],
                 source_run=origin, source_attempt=1, source_event="push", head=target, base=None,
                 execution=target, pr=None, route="source", scope_ref=b.ref, scope_before=before)),
             "original before, event or request mismatch")
+    return first
+
+
+def original_source(gh, api, store, journal, origin, *, archive=False):
+    first = admitted_source(gh, api, journal, origin, archive=archive)
+    b, target = first.bound, first.bound.check
     key = first.request.identifier()
     slot = DispatchClaims(store, target, target).slot(key)
     _, held = store.read(slot)
@@ -840,15 +851,24 @@ def settle_retry(gh, api, store, journal, native, origin, wanted, *, recovery=No
         print(f"Source retry worker={worker}: unresolved; no automatic resend")
 
 
-def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
-    queue = locators(gh)
-    for origin, attempt in (reversed(queue) if retry_only else queue):
+def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False,
+                    queue=None, scan=None, route_hint=None, seconds=420):
+    if queue is None:
+        queue = locators(gh)
+        if retry_only:
+            queue.reverse()
+    # A verified terminal removes this locator from the discovery revisit list.
+    for origin, attempt in tuple(queue):
+        if scan and scan.expired("settlement", seconds):
+            break
         try:
             native = live_origin(api, origin, attempt)
             if native is None:
                 continue
             title = native.get("display_title", "")
             if native["repository"]["id"] == IDS[PUBLIC] and title.startswith(RETRY_TITLE):
+                if wanted is not None and not retry_only:
+                    continue
                 try:
                     settle_retry(gh, api, store, journal, native, ident(int(title[len(RETRY_TITLE):])), wanted)
                 except RetryRefused as exc:
@@ -859,8 +879,10 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
             routes = ((PATHS.get(native["path"]),) if native["repository"]["id"] == IDS[PRODUCT]
                       else ROUTES)
             for route in routes:
-                if route is None:
+                if route is None or (route_hint is not None and route_hint != route):
                     continue
+                if scan and scan.expired("settlement", seconds):
+                    return
                 _, entry = journal.read((IDS[PRODUCT], origin, attempt, route))
                 if not entry:
                     continue
@@ -877,6 +899,8 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                 if not worker:
                     # Read-only recovery of an already-held dispatch, never a new POST.
                     worker = reconcile_run(gh, claims, request)
+                    if not worker and route == "source":
+                        notice("dispatch-reconcile", origin=origin, reason="no-matching-worker")
                 if not worker or wanted is not None and worker != wanted:
                     continue
                 report = assess(api, public_claim(entry, worker))
@@ -921,6 +945,10 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False):
                         and StatusWriter(gh, origin).read(generation, final.decision) == "exact"):
                     print(f"existing origin={origin}/{attempt} worker={worker}: {final.decision[0]} read back")
                     clear(gh, marker(origin, attempt))
+                    if scan and (origin, attempt) in scan.pending:
+                        scan.pending.remove((origin, attempt))
+                    if wanted is not None:
+                        return
                 else:
                     notice("terminal-readback", origin=origin, reason="status-unconfirmed")
         except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:
@@ -953,6 +981,21 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
         return  # The historical archive can only reuse its reviewed Worker.
     slot = IDS[PRODUCT], origin, attempt, route
     rev, old = journal.read(slot)
+    resume = None
+    guarded = (route == "source" and public and attempt == 1 and item["event"] == "push"
+               and item["ref"] == "refs/heads/main")
+    if old is not None:
+        key = old.request.identifier()
+        claim = DispatchClaims(store, old.bound.check, old.bound.execute)
+        _, held = store.read(claim.slot(key))
+        if held is not None:
+            need(held.owner == key[:48] and held.generation.binding == key, "reservation changed")
+            if held.generation.worker_run or not guarded or old.request.tag != SOURCE_TAG:
+                return
+            if not resumable(held):
+                notice("dispatch-held", origin=origin, reason="readback-only")
+                return
+            resume = held
     tag = old.request.tag if old is not None else fresh_worker(api, route)
     variable = {SOURCE_TAG: SOURCE_VARIABLE, CORE_TAG: CORE_VARIABLE, TAG: VARIABLE}[tag]
     # Deployment supplies one reviewed immutable ref. Missing admission fails
@@ -1009,8 +1052,17 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
             req, b = replace(req, wire=legacy_wire), replace(b, execute=target)
         need(old.request == req and old.bound == b, "event already bound to another version")
     claims = DispatchClaims(store, b.check, b.execute)
-    if old is not None and claims.held(req.identifier()):
-        return
+    if resume is not None:
+        need(admitted_source(gh, api, journal, origin, unsent=True) == old, "reservation changed")
+        queued(gh, marker(origin, attempt))
+        if reconcile_run(gh, claims, req) is not None:
+            return
+        need(journal.read((*slot[:3], RETRY_SLOT))[1] is None
+             and store.read((target, "emo-ci/source"))[1] is None, "existing Source claim")
+        statuses = gh.statuses(target)
+        need(len(statuses) < 100 and not any(row["context"].casefold() == "emo-ci/source"
+                                             for row in statuses), "existing Source status")
+        retry_target(api, target)
     first = prior_source(journal, b, req)
     if first:
         previous = predecessor(gh, api, store, first, b, req)
@@ -1026,12 +1078,16 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
         signal(gh, marker(origin, attempt))
         need(journal.cas(slot, rev, Admission(b, req, started, started + 86400), token_hex(24)),
              "admission not confirmed")
-    worker = send_once(gh, claims, req)
+    if guarded and tag == SOURCE_TAG:
+        worker = send_source(gh, store, b, req, resume=resume)
+    else:
+        worker = send_once(gh, claims, req)
     if worker is not None:
-        print(f"origin={origin}/{attempt} worker={worker}: dispatched once")
+        print(f"origin={origin}/{attempt} worker={worker}: dispatched once", flush=True)
 
 
 def main():
+    started = monotonic()
     gh = GitHub(os.environ["EMO_CI_TOKEN"])
     api = preflight(gh)
     event = os.environ["GITHUB_EVENT_NAME"]
@@ -1060,22 +1116,35 @@ def main():
     if event == "workflow_dispatch" and payload.get("inputs", {}).get("operation") == "retry-source":
         retry_source(gh, api, store, journal, payload["inputs"])
         return
-    if event == "workflow_run":
-        trigger = payload.get("workflow_run", {})
-        allowed = {r[2] for r in ROUTES.values()}
-        need(trigger.get("workflow_id") in allowed and trigger.get("repository", {}).get("id") == IDS[PUBLIC],
-             "unrelated upstream completion")
-        retry_only = trigger.get("head_branch") == RETRY_TAG
-        settle_existing(gh, api, store, journal, wanted=ident(trigger["id"]), retry_only=retry_only)
-        if retry_only:
-            return
-    else:
-        settle_existing(gh, api, store, journal)
     choices = payload.get("inputs", {})
     operation = choices.get("operation") if event == "workflow_dispatch" else "discover"
-    if operation == "settle":
+    need(operation in {"settle", "dispatch", "discover"}, "unknown operation")
+    scan = Scan(locators(gh), ident(int(os.environ["GITHUB_RUN_NUMBER"])), started)
+    print(f"scan stage=queue total={len(scan.queue)} batch={len(scan.pending)}", flush=True)
+    if event == "workflow_run":
+        trigger = payload.get("workflow_run", {})
+        allowed = {r[2]: route for route, r in ROUTES.items()}
+        need(trigger.get("workflow_id") in allowed and trigger.get("repository", {}).get("id") == IDS[PUBLIC],
+             "unrelated upstream completion")
+        wanted = ident(trigger["id"])
+        if trigger.get("head_branch") == RETRY_TAG:
+            settle_existing(gh, api, store, journal, wanted=wanted, retry_only=True, queue=scan.queue, scan=scan)
+            return
+        scan.index(journal)
+        route = allowed[trigger["workflow_id"]]
+        pending = scan.callback(route, trigger.get("display_title"), IDS[PRODUCT])
+        print(f"scan stage=callback worker={wanted} candidates={len(pending)}", flush=True)
+        settle_existing(gh, api, store, journal, wanted=wanted, queue=pending, route_hint=route, scan=scan)
+    else:
+        settle_existing(gh, api, store, journal, queue=scan.pending, scan=scan,
+                        seconds=420 if operation == "settle" else 180)
+        if operation == "settle":
+            return
+        if operation == "discover":
+            scan.index(journal)
+    if scan.expired("discovery"):
+        need(operation == "discover", "manual dispatch budget exhausted")
         return
-    need(operation in {"dispatch", "discover"}, "unknown operation")
     requested = [choices.get("route")] if operation == "dispatch" else AUTO_ROUTES
     need(all(route in MANUAL_ROUTES or route == "release-source" for route in requested),
          "unknown or retired route")
@@ -1111,13 +1180,20 @@ def main():
             requests = [manual(api, MANUAL_ROUTES, route=route, ref=choices["product_ref"],
                                run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))]
     else:
-        requests = []
+        batches = []
         for route, workflow in catalog.items():
+            if scan.expired("discovery"):
+                return
             lower = max(since, switched[route][1]).isoformat().replace("+00:00", "Z")
-            found = discover(api, {route: workflow}, created_since=lower, actors=("jsdfhasuh",))
-            print(f"discovery route={route} mode={switched[route][0]} candidates={len(found)}")
-            requests.extend(found)
+            found = discover(api, {route: workflow}, created_since=lower, actors=("jsdfhasuh",), scan=scan)
+            print(f"discovery route={route} mode={switched[route][0]} candidates={len(found)}", flush=True)
+            batches.append(found)
+        # Give each enabled route its newest turn before revisiting history.
+        requests = [item for group in zip_longest(*batches) for item in group if item is not None]
     for item in requests:
+        if scan.expired("dispatch"):
+            need(operation == "discover", "manual dispatch budget exhausted")
+            break
         try:
             route = item["route"]
             current = route_since(api, route)
@@ -1125,11 +1201,15 @@ def main():
                 continue  # Changed during scan: no new dispatch.
             dispatch_direct(gh, api, store, journal, item, public=current is not None and current[0] == "public")
         except (Refused, KeyError, ValueError, RuntimeError) as exc:
-            hint = source_refusal(exc) if item["route"] == "source" and isinstance(exc, Refused) else ""
-            print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: kept ({type(exc).__name__}){hint}")
+            if item["route"] == "source" and isinstance(exc, Refused):
+                print(f"origin={item['product_origin_id']}/{item['product_origin_attempt']}: "
+                      f"kept ({type(exc).__name__}){source_refusal(exc)}", flush=True)
+            else:
+                notice("dispatch", origin=item["product_origin_id"], exc=exc)
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
     try:
         main()
     except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:

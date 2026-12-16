@@ -30,6 +30,24 @@ the protected controller, use the same pinned helper checkout as the control
 workflow in a private workspace and run
 `python3 -B ci-broker/public/test_retry_control.py`. Never stage that checkout.
 
+## Ordinary main Source dispatch (not a shard retry)
+
+Discovery keeps the original admission, queue, receipt and pinned Worker. The
+dispatch slot alone tracks permission to send; it is **not** a product status.
+
+* A prepared, unsent reservation must win a separate confirmed CAS before
+  entering POST. A stale parent read rechecks only the same CAS candidate.
+* A later discovery can continue a prepared request, or make **one** further
+  attempt if the first invocation durably proved no POST or a definite API
+  rejection. It rechecks the native event, current protected main, pin, queue,
+  retry/status absence and existing Worker evidence. Never clear a reservation.
+* Legacy idle reservations, uncertain sends and missing response IDs are
+  readback-only. An ID logged as awaiting verification is a hint, not a
+  binding. The exact Worker must authenticate before record or settlement.
+  An empty list, an old timestamp or a stopped controller is not a retry permit.
+* For offline verification use the pinned helper checkout described above:
+  `python3 -B ci-broker/public/test_source_dispatch.py`.
+
 ## Settle one existing Source result; no Worker dispatch
 
 After independent review use the *original product push* run ID only:
