@@ -36,6 +36,8 @@ from native_journal import Admission, JournalStore, path as journal_path
 from owner_preflight import exact_rules
 from prepare_worker import CORE_TAG, CORE_VARIABLE, SOURCE_TAG, SOURCE_VARIABLE, TAG, VARIABLE, prepare
 from prepare_worker import RETRY_TAG, SOURCE_REVISION, retry_pin
+from prepare_worker import WEB_SDK114_VARIABLE, need_web_sdk114_admission
+from web_workflow_identity import LEGACY_WEB_BLOBS, WEB_SDK114_BLOB, WEB_SDK114_TAG
 from release_event import release_validation
 from product_queue import clear, held_name, locators, marker, present, signal
 from native_source_scope import push_before
@@ -160,6 +162,7 @@ class DirectRequest(ApprovedRequest):
         need(self.workflow == pathinfo[2] and self.path == ".github/workflows/" + pathinfo[1]
              and self.actor == OWNER and (self.tag == TAG
                   or (self.tag == CORE_TAG and obj["route"] in {"source", "web"})
+                  or (self.tag == WEB_SDK114_TAG and obj["route"] == "web")
                   or (self.tag in (SOURCE_TAG, RETRY_TAG) and obj["route"] == "source"))
              and ((self.tag == RETRY_TAG) == ("retry" in obj)),
              "unapproved runner")
@@ -955,8 +958,15 @@ def settle_existing(gh, api, store, journal, *, wanted=None, retry_only=False,
             notice("settlement", origin=origin, exc=exc)
 
 
-def fresh_worker(api, route):
-    # A pin is created last, after admission. Never migrate a recorded request.
+def fresh_worker(api, route, target=None):
+    # Never choose a new Worker for a stored admission.
+    if route == "web":
+        workflow = ROUTES[route][0]
+        blob = sha(api(f"{P}/contents/{workflow}?ref={sha(target)}")["sha"])
+        if blob == WEB_SDK114_BLOB:
+            need_web_sdk114_admission(api)
+            return WEB_SDK114_TAG  # Missing pin must not fall back to the old Web Worker.
+        need(blob in LEGACY_WEB_BLOBS, "unreviewed product Web workflow")
     versions = []
     if route == "source":
         versions.append((SOURCE_TAG, SOURCE_VARIABLE))
@@ -996,8 +1006,9 @@ def dispatch_direct(gh, api, store, journal, item, *, public):
                 notice("dispatch-held", origin=origin, reason="readback-only")
                 return
             resume = held
-    tag = old.request.tag if old is not None else fresh_worker(api, route)
-    variable = {SOURCE_TAG: SOURCE_VARIABLE, CORE_TAG: CORE_VARIABLE, TAG: VARIABLE}[tag]
+    tag = old.request.tag if old is not None else fresh_worker(api, route, item["target_sha"])
+    variable = {SOURCE_TAG: SOURCE_VARIABLE, CORE_TAG: CORE_VARIABLE, TAG: VARIABLE,
+                WEB_SDK114_TAG: WEB_SDK114_VARIABLE}[tag]
     # Deployment supplies one reviewed immutable ref. Missing admission fails
     # before the ledger or product is touched.
     pin = sha(api(C + "/actions/variables/" + variable)["value"])
@@ -1104,6 +1115,11 @@ def main():
                     "ref": "ci-worker-qt-focus-v3", "inputs": {"target_sha": target}, "return_run_details": True,
                 }, expected=200)
                 print(f"queued Windows focus: {ident(result['workflow_run_id'])}", flush=True)
+            return
+        if request_batch == "web-sdk114-v1":
+            need(sha(payload["inputs"].get("product_ref")) == os.environ["GITHUB_SHA"],
+                 "provide the reviewed public CI main SHA for Web preparation")
+            prepare(gh, api, web_sdk114=True)
             return
         need(request_batch in ("", "core-v2", "source-v3", "source-retry-v1"), "unsupported prepare input")
         prepare(gh, api, core=request_batch == "core-v2", source=request_batch == "source-v3",

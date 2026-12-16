@@ -3,6 +3,7 @@ import os
 
 from github_broker_transport import PUBLIC, Rejected, need, sha
 from owner_preflight import exact_rules
+from web_workflow_identity import WEB_SDK114_TAG
 
 TAG = "ci-worker-public-control-v1"
 RULE = "emo-ci-public-control-worker-v1"
@@ -13,6 +14,9 @@ CORE_VARIABLE = "EMO_CI_PUBLIC_CORE_WORKER_SHA"
 SOURCE_TAG = "ci-worker-public-source-v3"
 SOURCE_RULE = "emo-ci-public-source-worker-v3"
 SOURCE_VARIABLE = "EMO_CI_PUBLIC_SOURCE_WORKER_SHA"
+WEB_SDK114_RULE = "emo-ci-public-web-sdk114-worker-v1"
+WEB_SDK114_VARIABLE = "EMO_CI_PUBLIC_WEB_SDK114_WORKER_SHA"
+WEB_SDK114_PAUSED = "EMO_CI_PUBLIC_WEB_SDK114_PAUSED"
 ENV = "emo-product-source-readonly"
 C = "/repos/" + PUBLIC
 
@@ -71,7 +75,13 @@ def _optional(get, path):
         return None
 
 
-def prepare(gh, get, *, focus=False, core=False, source=False, retry=False):
+def need_web_sdk114_admission(get):
+    # Never disable the pin or SSH permissions of previously admitted work.
+    need(_optional(get, C + "/actions/variables/" + WEB_SDK114_PAUSED) is None,
+         "Web SDK 1.14 admissions paused")
+
+
+def prepare(gh, get, *, focus=False, core=False, source=False, retry=False, web_sdk114=False):
     """Called only after controller.preflight, for owner workflow_dispatch on protected main."""
     need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "manual prepare only")
     need(os.environ["GITHUB_ACTOR_ID"] == "49879362"
@@ -92,6 +102,10 @@ def prepare(gh, get, *, focus=False, core=False, source=False, retry=False):
         need(gh.worker_tag(SOURCE_TAG) == SOURCE_REVISION, "unreviewed Source predecessor")
         reviewed_retry(get, pin)
         tag_name, rule_name, variable = RETRY_TAG, RETRY_RULE, RETRY_VARIABLE
+    if web_sdk114:
+        need(not any((focus, core, source, retry)) and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
+             "invalid Web SDK 1.14 deployment")
+        tag_name, rule_name, variable = WEB_SDK114_TAG, WEB_SDK114_RULE, WEB_SDK114_VARIABLE
     ref = "refs/tags/" + tag_name
     ref_url = C + "/git/ref/tags/" + tag_name
     variable_url = C + "/actions/variables/" + variable
