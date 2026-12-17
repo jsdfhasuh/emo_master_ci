@@ -154,7 +154,12 @@ def assess(api, claim):
         if scope_only[0].get("conclusion") == "success":
             base_jobs = {"ingress", "Select source checks", "Source shard coverage"}
             skipped = set(jobs) - base_jobs
-            if not (skipped == {"source"} or skipped == set(expected) - base_jobs) or any(
+            # The pinned v3 matrix may be skipped before its job name is expanded.
+            unexpanded = "${{ matrix.platform }} source (${{ matrix.shard }}) / Python 3.10"
+            single_skip = skipped == {"source"} or (
+                claim["worker_tag"] == "ci-worker-public-source-v3"
+                and skipped == {unexpanded} and jobs[unexpanded].get("steps") == [])
+            if not (single_skip or skipped == set(expected) - base_jobs) or any(
                     jobs[name].get("conclusion") != "skipped" for name in skipped):
                 return result("failure", "worker_scope_shards_mismatch")
             expected = {name: expected[name] for name in base_jobs}
