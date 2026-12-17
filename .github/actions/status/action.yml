@@ -1,0 +1,23 @@
+name: Write the product status from the trusted summary job
+description: Never runs product code or downloads artifacts
+inputs:
+  sha: {description: Verified product status target, required: true}
+  context: {description: Product status context, required: true}
+  state: {description: Verified job state, required: true}
+  token: {description: Product status write only, required: true}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PRODUCT_SHA: ${{ inputs.sha }}
+        CONTEXT: ${{ inputs.context }}
+        STATE: ${{ inputs.state }}
+      run: |
+        set -eu
+        case "$STATE" in success|failure) ;; *) exit 2;; esac
+        gh api --method POST "repos/jsdfhasuh/emo_master/statuses/$PRODUCT_SHA" \
+          -f state="$STATE" -f context="$CONTEXT" \
+          -f description="Public CI: $STATE (attempt $GITHUB_RUN_ATTEMPT)" \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent

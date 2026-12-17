@@ -1,0 +1,62 @@
+"""Boundaries of the actual public entries; these checks do not substitute for a Windows build."""
+from pathlib import Path
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+FLOWS = ROOT / ".github" / "workflows"
+
+
+def read(path):
+    return yaml.safe_load(path.read_text(encoding="utf8"))
+
+
+class DirectRouteContracts(unittest.TestCase):
+    def testWebAndPackageWriteOnlyFromSeparateAutomaticSummaries(self):
+        for filename, context in (("ci-web.yml", "emo-ci/web"), ("ci-package.yml", "emo-ci/designer-validation")):
+            flow = read(FLOWS / filename)
+            jobs = flow["jobs"]
+            self.assertEqual(flow["permissions"], {"contents": "read"})
+            self.assertIn("github.ref_protected", jobs["admit"]["if"])
+            self.assertIn("github.actor_id", jobs["admit"]["if"])
+            self.assertEqual(jobs["summary"]["environment"], "emo-ci-control")
+            self.assertIn("!cancelled()", jobs["summary"]["if"])
+            self.assertIn("needs.admit.outputs.formal == 'true'", jobs["summary"]["if"])
+            self.assertEqual(jobs["summary"]["steps"][0]["with"]["ref"], "${{ github.workflow_sha }}")
+            status = jobs["summary"]["steps"][-1]
+            self.assertEqual(status["uses"], "./.github/actions/status")
+            self.assertEqual(status["with"]["context"], context)
+            self.assertEqual(status["with"]["sha"], "${{ needs.admit.outputs.target }}")
+            self.assertIn("&& 'success' || 'failure'", status["with"]["state"])
+            for name, job in jobs.items():
+                if name != "summary":
+                    self.assertNotIn("EMO_PRODUCT_STATUS_TOKEN", str(job))
+                    self.assertNotIn("emo-ci-control", str(job))
+
+    def testWebPreservesLinuxWindowsAndOwningRuntime(self):
+        job = read(FLOWS / "ci-web.yml")["jobs"]["web"]
+        profiles = {(row["profile"], row["os"]) for row in job["strategy"]["matrix"]["include"]}
+        self.assertEqual(profiles, {("linux-web", "ubuntu-latest"), ("windows-web", "windows-latest"),
+                                    ("windows-owning-runtime", "windows-latest")})
+        self.assertEqual(job["environment"], "emo-product-source-readonly")
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
+        self.assertIn("ci_owning_runtime.sh", job["steps"][-1]["run"])
+        self.assertIn("ci_web_checks.sh", job["steps"][-1]["run"])
+        self.assertNotIn("upload-artifact", str(job))
+
+    def testPackageIsPinnedReadOnlyAndSkippedBuildCannotPassVerification(self):
+        jobs = read(FLOWS / "ci-package.yml")["jobs"]
+        call = jobs["package"]
+        self.assertRegex(call["uses"], r"^jsdfhasuh/python_build_scripts/\.github/workflows/windows-package-mainline-v2\.yml@[0-9a-f]{40}$")
+        self.assertEqual(set(call["with"]), {"product_sha", "designer_only", "runtime_only"})
+        self.assertEqual(set(call["secrets"]), {"EMO_PRODUCT_SOURCE_DEPLOY_KEY"})
+        self.assertEqual(call["with"]["product_sha"], "${{ needs.admit.outputs.execution }}")
+        step = jobs["verify"]["steps"][0]
+        self.assertEqual(step["env"]["RESULT"], "${{ needs.package.result }}")
+        self.assertIn('test "$RESULT" = success', step["run"])
+        self.assertIn('test "$VERIFIED_SHA" = "$SOURCE"', step["run"])
+        self.assertIn('test "$VERIFIED_TARGET" = "$TARGET"', step["run"])
+        self.assertIn("needs.verify.result == 'success'", jobs["summary"]["steps"][-1]["with"]["state"])
+        self.assertNotIn("upload-artifact", str(jobs))
