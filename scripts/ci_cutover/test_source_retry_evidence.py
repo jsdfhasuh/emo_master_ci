@@ -70,12 +70,70 @@ class Evidence:
 
     def api(self, path):
         root = f"{s.ACTIONS}/runs/{self.run['id']}"
-        return {root: self.run,
+        return {root: self.run, root + "/attempts/1": self.run,
                 root + "/attempts/1/jobs?per_page=100": dict(total_count=len(self.jobs), jobs=list(self.jobs.values())),
                 root + "/artifacts?per_page=100": dict(total_count=len(self.artifacts), artifacts=self.artifacts)}[path]
 
     def verify(self, retry=None):
         return s.source_evidence(self.api, self.claim, self.logs.__getitem__, retry=retry)
+
+
+class ScopeSettlementTests(unittest.TestCase):
+    # This is the name returned by the attempt Jobs API when the pinned v3
+    # workflow skips matrix expansion, not the identifier of a rendered shard.
+    placeholder = "${{ matrix.platform }} source (${{ matrix.shard }}) / Python 3.10"
+
+    def evidence(self, *skips):
+        e = Evidence(failed=())
+        e.run["conclusion"] = "success"
+        e.jobs[s.SCOPE]["steps"][-1]["conclusion"] = "success"
+        e.jobs[s.SUMMARY]["conclusion"] = "success"
+        e.jobs[s.SUMMARY]["steps"][0]["conclusion"] = "success"
+        for name in s.LANES.values():
+            e.jobs.pop(name)
+        for i, name in enumerate(skips, 1):
+            e.jobs[name] = dict(e.jobs[s.SCOPE], id=2340+i, name=name, conclusion="skipped", labels=[], steps=[])
+        e.artifacts.clear()
+        return e
+
+    def decide(self, e):
+        return s.assess(e.api, dict(e.claim, route="source", event="push"))
+
+    def test_scope_only_accepts_exact_skipped_shapes(self):
+        for names in ((self.placeholder,), ("source",), tuple(s.LANES.values())):
+            with self.subTest(names=names):
+                result = self.decide(self.evidence(*names))
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("success", "required_jobs_and_steps_verified"))
+
+    def test_scope_only_keeps_evidence_and_matrix_guards(self):
+        details = (
+            (("source-matrix",), lambda e: None, "failure", "worker_scope_shards_mismatch"),
+            ((self.placeholder, "source"), lambda e: None, "failure", "worker_scope_shards_mismatch"),
+            ((self.placeholder,), lambda e: e.jobs[self.placeholder].update(conclusion="success"),
+             "failure", "worker_scope_shards_mismatch"),
+            ((self.placeholder,), lambda e: e.jobs[self.placeholder]["steps"].extend(e.jobs["ingress"]["steps"]),
+             "failure", "worker_scope_shards_mismatch"),
+            ((self.placeholder,), lambda e: e.jobs[self.placeholder].update(status="in_progress"),
+             "pending", "worker_jobs_unconfirmed"),
+            ((self.placeholder,), lambda e: e.jobs[s.SCOPE]["steps"][-1].update(conclusion="skipped"),
+             "failure", "worker_job_set_mismatch"),
+            ((self.placeholder,), lambda e: e.jobs[s.SUMMARY]["steps"][0].update(conclusion="skipped"),
+             "failure", "required_step_not_successful"),
+            ((self.placeholder,), lambda e: e.jobs["ingress"]["steps"][0].update(conclusion="skipped"),
+             "failure", "required_step_not_successful"),
+        )
+        for names, alter, state, reason in details:
+            with self.subTest(names=names, reason=reason):
+                e = self.evidence(*names)
+                alter(e)
+                result = self.decide(e)
+                self.assertEqual((result["state"], result["reason"]), (state, reason))
+
+    def test_unexpanded_job_does_not_change_the_previous_core_worker_contract(self):
+        e = self.evidence(self.placeholder)
+        e.claim["worker_tag"] = e.run["head_branch"] = "ci-worker-public-core-v2"
+        self.assertEqual(self.decide(e)["reason"], "worker_scope_shards_mismatch")
 
 
 class EvidenceTests(unittest.TestCase):
