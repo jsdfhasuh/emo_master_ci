@@ -19,7 +19,9 @@ class DirectRouteContracts(unittest.TestCase):
             self.assertTrue(concurrency["cancel-in-progress"])
             guard = route + "-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || "
             self.assertTrue(concurrency["group"].startswith(guard), route)
-            self.assertIn("github.event.client_payload.pr || github.event.client_payload.ref", concurrency["group"])
+            key = ("format('{0}-{1}', github.event.client_payload.pr || github.event.client_payload.ref, "
+                   "github.event.client_payload.target) }}")
+            self.assertTrue(concurrency["group"].endswith(key), route)
 
     def testWebAndPackageWriteOnlyFromSeparateAutomaticSummaries(self):
         for filename, context in (("ci-web.yml", "emo-ci/web"), ("ci-package.yml", "emo-ci/designer-validation")):

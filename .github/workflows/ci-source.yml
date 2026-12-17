@@ -18,8 +18,10 @@ on:
         default: full
 permissions:
   contents: read
+# A delayed dispatch for an older product commit must not cancel a newer commit.
+# Coalesce duplicate targets only; distinct commits may use concurrent runner time.
 concurrency:
-  group: source-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || github.event_name == 'pull_request' && format('public-pr-{0}', github.event.number) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
+  group: source-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || github.event_name == 'pull_request' && format('public-pr-{0}', github.event.number) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || format('{0}-{1}', github.event.client_payload.pr || github.event.client_payload.ref, github.event.client_payload.target) }}
   cancel-in-progress: true
 
 jobs:

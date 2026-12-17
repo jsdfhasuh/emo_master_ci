@@ -16,7 +16,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: package-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
+  group: package-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || format('{0}-{1}', github.event.client_payload.pr || github.event.client_payload.ref, github.event.client_payload.target) }}
   cancel-in-progress: true
 jobs:
   admit:
