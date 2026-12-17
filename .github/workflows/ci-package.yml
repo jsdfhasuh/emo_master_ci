@@ -16,7 +16,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: package-${{ (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
+  group: package-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
   cancel-in-progress: true
 jobs:
   admit:
@@ -49,7 +49,7 @@ jobs:
         run: python -I scripts/direct_event.py package
   package:
     needs: admit
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@d033f588ee5aae2b7708aac91a63cf4c5f8b89e2
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@faf594b0f44fcebf955ff8a9cd69765dff83407e
     with:
       product_sha: ${{ needs.admit.outputs.execution }}
       designer_only: ${{ needs.admit.outputs.package == 'designer' }}

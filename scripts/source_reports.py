@@ -43,6 +43,16 @@ def select(downloads, destination, jobs, attempt, sha, suite):
     if attempt < 1:
         raise ValueError("Invalid workflow attempt")
     expected = {f"shard/{p}/{s}": (p, s) for p, shards in SHARDS.items() for s in shards}
+    def fail_shards(reason, names):
+        # Expose only known matrix names and a bounded public reason.
+        note = reason + ": " + ", ".join(n.removeprefix("shard/") for n in names)
+        for variable, line in (("GITHUB_STEP_SUMMARY", "**Source shard check:** " + note),
+                               ("GITHUB_OUTPUT", "problems=" + note)):
+            if path := os.environ.get(variable):
+                with Path(path).open("a", encoding="utf-8") as stream:
+                    print(line, file=stream)
+        raise ValueError(note)
+
     latest = {}
     seen = set()
     for job in jobs:
@@ -51,13 +61,13 @@ def select(downloads, destination, jobs, attempt, sha, suite):
             continue
         n = job["run_attempt"]
         if type(n) is not int or not 1 <= n <= attempt or (name, n) in seen:
-            raise ValueError(f"Invalid or duplicate job attempt for {name}")
+            fail_shards("Invalid or duplicate job attempt", [name])
         seen.add((name, n))
         if name not in latest or n > latest[name]["run_attempt"]:
             latest[name] = job
     bad = [name for name in expected if latest.get(name, {}).get("conclusion") != "success"]
     if bad:
-        raise ValueError(f"Missing or unsuccessful latest job(s): {', '.join(bad)}")
+        fail_shards("Missing or unsuccessful latest job(s)", bad)
     rows = []
     directories = [d.name for d in downloads.iterdir() if d.is_dir()] if downloads.is_dir() else []
     for name, (platform, shard) in expected.items():
@@ -65,14 +75,17 @@ def select(downloads, destination, jobs, attempt, sha, suite):
         prefix = f"source-shard-{platform}-{shard}-"
         artifact_attempts = [int(d[len(prefix):]) for d in directories if d.startswith(prefix) and d[len(prefix):].isdigit()]
         if artifact_attempts and max(artifact_attempts) > n:
-            raise ValueError(f"A newer report has no matching job: {name}")
+            fail_shards("A newer report has no matching job", [name])
         # An expired or missing report for the latest job cannot fall back to older green.
         path = downloads / f"source-shard-{platform}-{shard}-{n}" / "ci-shard.json"
         if not path.is_file():
-            raise ValueError(f"Missing report for {name} attempt {n}; rerun the full workflow")
-        report = checked(json.loads(path.read_text(encoding="utf-8")), platform, shard, sha, suite)
+            fail_shards(f"Missing report from attempt {n}; rerun the full workflow", [name])
+        try:
+            report = checked(json.loads(path.read_text(encoding="utf-8")), platform, shard, sha, suite)
+        except (OSError, KeyError, TypeError, ValueError):
+            fail_shards(f"Invalid anonymous coverage report from attempt {n}", [name])
         if report["exitstatus"] or "failed" in report["outcomes"].values():
-            raise ValueError(f"Latest report failed: {name}, attempt {n}")
+            fail_shards(f"Latest report failed in attempt {n}", [name])
         save(destination / platform / (shard + ".json"), report)
         counts = Counter(report["outcomes"].values())
         rows.append(f"| {platform}/{shard} | {n} ({'executed' if n == attempt else 'reused'}) | "

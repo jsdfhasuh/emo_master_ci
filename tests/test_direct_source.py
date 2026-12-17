@@ -57,6 +57,17 @@ class SourceReportsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing or unsuccessful"):
             self.select(3)
 
+    def testFailureSummaryIsActionableWithoutPrivateLogs(self):
+        self.add_job("windows", "designer-2", 2, "failure", False)
+        root = self.downloads.parent
+        summary, output = root / "summary", root / "output"
+        with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}):
+            with self.assertRaisesRegex(ValueError, "windows/designer-2"):
+                select(self.downloads, self.selected, self.jobs, 2, self.sha, "daily")
+        self.assertIn("windows/designer-2", summary.read_text(encoding="utf8"))
+        self.assertEqual(output.read_text(encoding="utf8").splitlines(),
+                         ["problems=Missing or unsuccessful latest job(s): windows/designer-2"])
+
     def test_export_drops_private_fields_and_rejects_raw_ids_or_identity_mismatch(self):
         data = self.add_job("linux", "other", 2, "success", False)
         data["diagnostic"] = "not public"

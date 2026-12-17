@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: web-${{ (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
+  group: web-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || github.event.client_payload.pr || github.event.client_payload.ref }}
   cancel-in-progress: true
 jobs:
   admit:
@@ -80,13 +80,15 @@ jobs:
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$EXPECTED"
+          summary="$GITHUB_STEP_SUMMARY"
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
           if [ "$PROFILE" = windows-owning-runtime ]; then
             bash web_panel/scripts/ci_owning_runtime.sh >"$RUNNER_TEMP/owning.log" 2>&1
           else
             mode=platform; if [ "$FULL" = true ]; then mode=full; fi
             bash web_panel/scripts/ci_web_checks.sh "$mode" >"$RUNNER_TEMP/web.log" 2>&1
           fi
-          echo "Passed: $PROFILE on $EXPECTED" >> "$GITHUB_STEP_SUMMARY"
+          echo "Passed: $PROFILE on $EXPECTED" >> "$summary"
   summary:
     needs: [admit, web]
     if: >-

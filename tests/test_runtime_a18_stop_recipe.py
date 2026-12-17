@@ -18,9 +18,7 @@ class IndependentDiagnostics(unittest.TestCase):
             self.assertEqual(env["QT_QPA_PLATFORM"],"offscreen")
             self.assertEqual(env["GITHUB_SHA"],runner.SOURCE)
             self.assertFalse({"EMO_CI_TOKEN","GITHUB_OUTPUT","ACTIONS_RUNTIME_TOKEN"} & env.keys())
-    def test_each_profile_has_own_activation_and_ciphertext_only(self):
-        for n in ("a18","stop"):
-            w=Path(".github/workflows",f"runtime-{n}-original-v2.yml").read_text()
-            self.assertIn(f".github/diagnostic-activation/{n}-original-v2.json",w)
-            self.assertIn(f"path: ${{{{ runner.temp }}}}/{n}-evidence.tar.age",w)
-            self.assertNotIn("secrets.",w)
+    def test_retired_profiles_are_not_live_public_entries(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        self.assertEqual({p.name for p in workflows.glob("*.yml")},
+                         {"ci-source.yml", "ci-web.yml", "ci-package.yml"})

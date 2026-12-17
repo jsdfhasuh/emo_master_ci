@@ -13,6 +13,14 @@ def read(path):
 
 
 class DirectRouteContracts(unittest.TestCase):
+    def testRetriesCannotPreemptANewerFirstAttemptForTheSameProductRef(self):
+        for route in ("source", "web", "package"):
+            concurrency = read(FLOWS / f"ci-{route}.yml")["concurrency"]
+            self.assertTrue(concurrency["cancel-in-progress"])
+            guard = route + "-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || "
+            self.assertTrue(concurrency["group"].startswith(guard), route)
+            self.assertIn("github.event.client_payload.pr || github.event.client_payload.ref", concurrency["group"])
+
     def testWebAndPackageWriteOnlyFromSeparateAutomaticSummaries(self):
         for filename, context in (("ci-web.yml", "emo-ci/web"), ("ci-package.yml", "emo-ci/designer-validation")):
             flow = read(FLOWS / filename)
