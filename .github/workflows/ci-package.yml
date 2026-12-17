@@ -49,7 +49,7 @@ jobs:
         run: python -I scripts/direct_event.py package
   package:
     needs: admit
-    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@faf594b0f44fcebf955ff8a9cd69765dff83407e
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@d7628a7d6eaf47593a193048c61f3caa35b0bba0
     with:
       product_sha: ${{ needs.admit.outputs.execution }}
       designer_only: ${{ needs.admit.outputs.package == 'designer' }}

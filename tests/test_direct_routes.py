@@ -49,7 +49,7 @@ class DirectRouteContracts(unittest.TestCase):
         profiles = {(row["profile"], row["os"]) for row in job["strategy"]["matrix"]["include"]}
         self.assertEqual(profiles, {("linux-web", "ubuntu-latest"), ("windows-web", "windows-latest"),
                                     ("windows-owning-runtime", "windows-latest")})
-        self.assertEqual(job["environment"], "emo-product-source-readonly")
+        self.assertEqual(job["environment"], "emo-product-source-direct-readonly")
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
         self.assertIn("ci_owning_runtime.sh", job["steps"][-1]["run"])

@@ -64,7 +64,7 @@ jobs:
   scope:
     needs: admit
     runs-on: ubuntu-latest
-    environment: emo-product-source-readonly
+    environment: emo-product-source-direct-readonly
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
     steps:
@@ -109,7 +109,7 @@ jobs:
     needs: [admit, scope]
     if: needs.scope.outputs.run_full == 'true'
     runs-on: ubuntu-latest
-    environment: emo-product-source-readonly
+    environment: emo-product-source-direct-readonly
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -136,7 +136,7 @@ jobs:
     needs: [admit, scope]
     if: needs.scope.outputs.run_full == 'true'
     runs-on: ${{ matrix.os }}
-    environment: emo-product-source-readonly
+    environment: emo-product-source-direct-readonly
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -222,7 +222,7 @@ jobs:
     needs: [admit, scope, shards]
     if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full == 'true'"
     runs-on: ubuntu-latest
-    environment: emo-product-source-readonly
+    environment: emo-product-source-direct-readonly
     permissions: {contents: read, actions: read}
     outputs:
       problems: ${{ steps.reconcile.outputs.problems }}

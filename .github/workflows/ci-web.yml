@@ -47,7 +47,7 @@ jobs:
     needs: admit
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.profile }}
-    environment: emo-product-source-readonly
+    environment: emo-product-source-direct-readonly
     timeout-minutes: 30
     strategy:
       fail-fast: false
