@@ -1,0 +1,306 @@
+name: Source
+run-name: Source · ${{ github.event.client_payload.target || inputs.product_sha || github.ref }}
+on:
+  pull_request:
+    branches: [main]
+  repository_dispatch:
+    types: [emo-source]
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: Exact private product SHA; manual checks publish no status
+        type: string
+        required: true
+      suite:
+        description: Source test suite
+        type: choice
+        options: [full, daily]
+        default: full
+permissions:
+  contents: read
+# A delayed dispatch for an older product commit must not cancel a newer commit.
+# Coalesce duplicate targets only; distinct commits may use concurrent runner time.
+concurrency:
+  group: source-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || github.event_name == 'pull_request' && format('public-pr-{0}', github.event.number) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || format('{0}-{1}', github.event.client_payload.pr || github.event.client_payload.ref, github.event.client_payload.target) }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python -m pip install PyYAML==6.0.3
+      - run: python -m unittest discover -s tests -p 'test_*.py' -v
+
+  admit:
+    if: >-
+      github.event_name != 'pull_request' && github.repository == 'jsdfhasuh/emo_master_ci' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.actor_id == github.repository_owner_id || github.actor_id == vars.EMO_CI_DIRECT_ACTOR_ID)
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      execution: ${{ steps.event.outputs.execution }}
+      target: ${{ steps.event.outputs.target }}
+      formal: ${{ steps.event.outputs.formal }}
+      product_event: ${{ steps.event.outputs.product_event }}
+      ref: ${{ steps.event.outputs.ref }}
+      base: ${{ steps.event.outputs.base }}
+      suite: ${{ steps.event.outputs.suite }}
+      force_full: ${{ steps.event.outputs.force_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/direct_event.py
+          sparse-checkout-cone-mode: false
+      - id: event
+        run: python -I scripts/direct_event.py source
+
+  scope:
+    needs: admit
+    runs-on: ubuntu-latest
+    environment: emo-product-source-direct-readonly
+    outputs:
+      run_full: ${{ steps.select.outputs.run_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/source_scope.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.execution }}
+          path: product
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Fetch the comparison revision; if unavailable run full checks
+        id: base
+        if: needs.admit.outputs.base != '' && needs.admit.outputs.force_full != 'true'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.base }}
+          path: base
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: /.gitattributes
+          sparse-checkout-cone-mode: false
+      - name: Test and run the product scope selector
+        id: select
+        env:
+          TARGET: ${{ needs.admit.outputs.execution }}
+          ORIGINAL: ${{ needs.admit.outputs.product_event }}
+          PRODUCT_REF: ${{ needs.admit.outputs.ref }}
+          BASE: ${{ needs.admit.outputs.base }}
+          FORCE_FULL: ${{ needs.admit.outputs.force_full }}
+          BASE_READY: ${{ steps.base.outcome }}
+        run: python -I scripts/source_scope.py
+
+  static:
+    needs: [admit, scope]
+    if: needs.scope.outputs.run_full == 'true'
+    runs-on: ubuntu-latest
+    environment: emo-product-source-direct-readonly
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.execution }}
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.10'
+      - name: Check proto, Ruff and mypy once
+        env:
+          EMO_PRODUCT_SHA: ${{ needs.admit.outputs.execution }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$EMO_PRODUCT_SHA"
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
+          python -m pip install -r requirements-dev.txt >"$RUNNER_TEMP/static-deps.log" 2>&1
+          python scripts/ci_check.py --public --static-only >"$RUNNER_TEMP/static.log" 2>&1
+
+  shards:
+    name: shard/${{ matrix.platform }}/${{ matrix.shard }}
+    needs: [admit, scope]
+    if: needs.scope.outputs.run_full == 'true'
+    runs-on: ${{ matrix.os }}
+    environment: emo-product-source-direct-readonly
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, platform: linux, shard: runtime}
+          - {os: ubuntu-latest, platform: linux, shard: other}
+          - {os: windows-latest, platform: windows, shard: runtime-1}
+          - {os: windows-latest, platform: windows, shard: runtime-2}
+          - {os: windows-latest, platform: windows, shard: designer-1}
+          - {os: windows-latest, platform: windows, shard: designer-2}
+    env:
+      EMO_PRODUCT_SHA: ${{ needs.admit.outputs.execution }}
+      SUITE: ${{ needs.admit.outputs.suite }}
+      PLATFORM: ${{ matrix.platform }}
+      SHARD: ${{ matrix.shard }}
+      QT_QPA_PLATFORM: ${{ matrix.platform == 'windows' && 'windows' || 'offscreen' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.execution }}
+          path: product
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.10'
+      - name: Install product test dependencies
+        shell: bash
+        working-directory: product
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$EMO_PRODUCT_SHA"
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
+          python -m pip install -r requirements-dev.txt >"$RUNNER_TEMP/shard-deps.log" 2>&1
+      - name: Verify the native Windows 1920x1080 Qt screen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: product
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          $env:PYTHONPATH = (Resolve-Path 'src').Path
+          foreach ($name in 'GITHUB_ENV','GITHUB_OUTPUT','GITHUB_PATH','GITHUB_STATE','GITHUB_STEP_SUMMARY') {
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+          }
+          python -c "import emo_master; from PySide2.QtWidgets import QApplication; app=QApplication([]); g=app.primaryScreen().geometry(); assert app.platformName()=='windows' and g.width()>=1920 and g.height()>=1080" *> "$env:RUNNER_TEMP/display.log"
+          exit $LASTEXITCODE
+      - name: Run the actual pytest shard
+        id: tests
+        shell: bash
+        working-directory: product
+        run: |
+          set -eu
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
+          python scripts/ci_check.py --public --pytest-only --platform "$PLATFORM" --suite "$SUITE" --shard "$SHARD" >"$RUNNER_TEMP/pytest.log" 2>&1
+      - name: Fetch the trusted public report filter after product code has finished
+        id: filter
+        if: "!cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+          sparse-checkout: scripts/source_reports.py
+          sparse-checkout-cone-mode: false
+      - name: Extract anonymous case IDs and outcomes only
+        id: export
+        if: "!cancelled() && steps.filter.outcome == 'success'"
+        shell: bash
+        run: |
+          python -I controller/scripts/source_reports.py export --sha "$EMO_PRODUCT_SHA" --suite "$SUITE"             --platform "$PLATFORM" --shard "$SHARD" --source product/build/ci-shard.json --output safe/ci-shard.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && steps.export.outcome == 'success'"
+        with:
+          name: source-shard-${{ matrix.platform }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: safe/ci-shard.json
+          if-no-files-found: error
+          retention-days: 7
+
+  coverage:
+    needs: [admit, scope, shards]
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full == 'true'"
+    runs-on: ubuntu-latest
+    environment: emo-product-source-direct-readonly
+    permissions: {contents: read, actions: read}
+    outputs:
+      problems: ${{ steps.reconcile.outputs.problems }}
+    env:
+      TARGET: ${{ needs.admit.outputs.execution }}
+      SUITE: ${{ needs.admit.outputs.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/source_reports.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.execution }}
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: product
+          sparse-checkout: /scripts/ci_shard_summary.py
+          sparse-checkout-cone-mode: false
+      - name: Find the actual attempt for every shard of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" > jobs.json
+      - id: artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: source-shard-*
+          path: downloads
+          merge-multiple: false
+      - name: Reconcile reports with the latest actual jobs and the product coverage contract
+        id: reconcile
+        env:
+          DOWNLOAD: ${{ steps.artifacts.outcome }}
+        run: |
+          set -eu
+          test "$(git -C product rev-parse HEAD)" = "$TARGET"
+          python -I scripts/source_reports.py select --sha "$TARGET" --suite "$SUITE"             --source downloads --output selected --attempt "$GITHUB_RUN_ATTEMPT" --jobs jobs.json
+          test "$DOWNLOAD" = success
+          for platform in linux windows; do
+            env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY               python -I product/scripts/ci_shard_summary.py --platform "$platform" --suite "$SUITE"               --sha "$TARGET" --reports "selected/$platform" >"$RUNNER_TEMP/coverage-$platform.log" 2>&1
+          done
+
+  summary:
+    needs: [admit, scope, static, shards, coverage]
+    if: "!cancelled() && needs.admit.result == 'success' && needs.admit.outputs.formal == 'true'"
+    runs-on: ubuntu-latest
+    environment: emo-ci-control
+    env:
+      STATE: ${{ needs.scope.result == 'success' && ((needs.scope.outputs.run_full == 'false' && needs.static.result == 'skipped' && needs.shards.result == 'skipped' && needs.coverage.result == 'skipped') || (needs.scope.outputs.run_full == 'true' && needs.static.result == 'success' && needs.shards.result == 'success' && needs.coverage.result == 'success')) && 'success' || 'failure' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions/status
+      - uses: ./.github/actions/status
+        with:
+          token: ${{ secrets.EMO_PRODUCT_STATUS_TOKEN }}
+          sha: ${{ needs.admit.outputs.target }}
+          context: emo-ci/source
+          state: ${{ env.STATE }}
+      - name: Report the posted verdict
+        env:
+          TARGET: ${{ needs.admit.outputs.target }}
+          HEAVY: ${{ needs.scope.outputs.run_full }}
+          PROBLEMS: ${{ needs.coverage.outputs.problems }}
+          SCOPE: ${{ needs.scope.result }}
+          STATIC: ${{ needs.static.result }}
+          SHARDS: ${{ needs.shards.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+        run: |
+          echo "Source: $STATE on $TARGET. Shards required: $HEAVY. [Jobs and attempts]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Scope: $SCOPE; static: $STATIC; shards: $SHARDS; coverage: $COVERAGE." >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PROBLEMS" ]; then echo "$PROBLEMS" >> "$GITHUB_STEP_SUMMARY"; fi
+          test "$STATE" = success

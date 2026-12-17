@@ -1,0 +1,93 @@
+name: Windows package validation
+run-name: Windows package validation · ${{ github.event.client_payload.target || inputs.product_sha }}
+on:
+  repository_dispatch:
+    types: [emo-package]
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: Exact private product SHA; manual checks never publish formal statuses
+        type: string
+        required: true
+      package_target:
+        type: choice
+        options: [runtime, designer]
+        default: runtime
+permissions:
+  contents: read
+concurrency:
+  group: package-${{ github.run_attempt != '1' && format('retry-{0}', github.run_id) || (github.event_name == 'workflow_dispatch' || github.event.client_payload.event == 'workflow_dispatch') && github.run_id || format('{0}-{1}', github.event.client_payload.pr || github.event.client_payload.ref, github.event.client_payload.target) }}
+  cancel-in-progress: true
+jobs:
+  admit:
+    if: >-
+      github.repository == 'jsdfhasuh/emo_master_ci' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && (github.actor_id == github.repository_owner_id ||
+      github.actor_id == vars.EMO_CI_DIRECT_ACTOR_ID)
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      execution: ${{ steps.event.outputs.execution }}
+      target: ${{ steps.event.outputs.target }}
+      formal: ${{ steps.event.outputs.formal }}
+      product_event: ${{ steps.event.outputs.product_event }}
+      package: ${{ steps.event.outputs.package }}
+      suite: ${{ steps.event.outputs.suite }}
+      ref: ${{ steps.event.outputs.ref }}
+      base: ${{ steps.event.outputs.base }}
+      head: ${{ steps.event.outputs.head }}
+      pr: ${{ steps.event.outputs.pr }}
+      force_full: ${{ steps.event.outputs.force_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/direct_event.py
+          sparse-checkout-cone-mode: false
+      - id: event
+        run: python -I scripts/direct_event.py package
+  package:
+    needs: admit
+    uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@d7628a7d6eaf47593a193048c61f3caa35b0bba0
+    with:
+      product_sha: ${{ needs.admit.outputs.execution }}
+      designer_only: ${{ needs.admit.outputs.package == 'designer' }}
+      runtime_only: ${{ needs.admit.outputs.package == 'runtime' }}
+    secrets:
+      EMO_PRODUCT_SOURCE_DEPLOY_KEY: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+  verify:
+    needs: [admit, package]
+    if: ${{ !cancelled() && needs.admit.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm the native Windows job actually built and verified this exact target
+        env:
+          RESULT: ${{ needs.package.result }}
+          SOURCE: ${{ needs.admit.outputs.execution }}
+          TARGET: ${{ needs.admit.outputs.package }}
+          VERIFIED_SHA: ${{ needs.package.outputs.verified_sha }}
+          VERIFIED_TARGET: ${{ needs.package.outputs.verified_target }}
+        run: |
+          test "$RESULT" = success
+          test "$VERIFIED_SHA" = "$SOURCE"
+          test "$VERIFIED_TARGET" = "$TARGET"
+          echo "Verified $VERIFIED_TARGET on Windows at $VERIFIED_SHA; no package uploaded" >> "$GITHUB_STEP_SUMMARY"
+  summary:
+    needs: [admit, verify]
+    if: >-
+      !cancelled() && needs.admit.result == 'success' && needs.admit.outputs.formal == 'true'
+    runs-on: ubuntu-latest
+    environment: emo-ci-control
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions/status
+      - uses: ./.github/actions/status
+        with:
+          token: ${{ secrets.EMO_PRODUCT_STATUS_TOKEN }}
+          sha: ${{ needs.admit.outputs.target }}
+          context: emo-ci/designer-validation
+          state: ${{ needs.verify.result == 'success' && 'success' || 'failure' }}
