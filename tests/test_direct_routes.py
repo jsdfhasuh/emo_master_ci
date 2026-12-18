@@ -24,6 +24,10 @@ class DirectRouteContracts(unittest.TestCase):
             self.assertTrue(concurrency["group"].endswith(key), route)
 
     def testWebAndPackageWriteOnlyFromSeparateAutomaticSummaries(self):
+        for route in ("source", "web", "package"):
+            jobs = read(FLOWS / f"ci-{route}.yml")["jobs"]
+            self.assertEqual([name for name, job in jobs.items() if "secrets.EMO_CI_TOKEN" in str(job)], ["summary"])
+            self.assertEqual(jobs["summary"]["environment"], "emo-ci-control")
         for filename, context in (("ci-web.yml", "emo-ci/web"), ("ci-package.yml", "emo-ci/designer-validation")):
             flow = read(FLOWS / filename)
             jobs = flow["jobs"]
@@ -41,7 +45,7 @@ class DirectRouteContracts(unittest.TestCase):
             self.assertIn("&& 'success' || 'failure'", status["with"]["state"])
             for name, job in jobs.items():
                 if name != "summary":
-                    self.assertNotIn("EMO_PRODUCT_STATUS_TOKEN", str(job))
+                    self.assertNotIn("secrets.EMO_CI_TOKEN", str(job))
                     self.assertNotIn("emo-ci-control", str(job))
 
     def testWebPreservesLinuxWindowsAndOwningRuntime(self):

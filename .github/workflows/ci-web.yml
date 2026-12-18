@@ -103,7 +103,7 @@ jobs:
           sparse-checkout: .github/actions/status
       - uses: ./.github/actions/status
         with:
-          token: ${{ secrets.EMO_PRODUCT_STATUS_TOKEN }}
+          token: ${{ secrets.EMO_CI_TOKEN }}
           sha: ${{ needs.admit.outputs.target }}
           context: emo-ci/web
           state: ${{ needs.web.result == 'success' && 'success' || 'failure' }}
