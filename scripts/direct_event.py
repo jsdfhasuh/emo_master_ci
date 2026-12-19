@@ -100,7 +100,7 @@ def sdk_identity():
             or lock["assetName"] != "panel-sdk-" + version + ".zip"
             or not re.fullmatch("[a-f0-9]{64}", lock["archiveSha256"])):
         raise ValueError("Unexpected SDK identity")
-    return dict(tag=lock["releaseTag"], asset=lock["assetName"], digest=lock["archiveSha256"],
+    return dict(tag="sdk-ci-v" + version, asset=lock["assetName"], digest=lock["archiveSha256"],
                 source=sha(lock["sourceSha"]))
 
 
