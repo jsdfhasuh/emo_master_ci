@@ -1,5 +1,5 @@
 name: Web
-run-name: Web · ${{ github.event.client_payload.target || inputs.product_sha }}
+run-name: Web · ${{ github.event.client_payload.target || inputs.product_sha }} · ${{ inputs.web_sha }}
 on:
   repository_dispatch:
     types: [emo-web]
@@ -8,7 +8,11 @@ on:
       product_sha:
         description: Exact private product SHA; manual checks never publish formal statuses
         type: string
-        required: true
+        required: false
+      web_sha:
+        description: Exact Web SHA, alone or paired with a product SHA
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -21,8 +25,11 @@ jobs:
       github.ref_protected && (github.actor_id == github.repository_owner_id ||
       github.actor_id == vars.EMO_CI_DIRECT_ACTOR_ID)
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.web_sha && 'emo-web-source-direct-readonly' || 'emo-product-source-direct-readonly' }}
     timeout-minutes: 4
     outputs:
+      web: ${{ steps.pair.outputs.web }}
+      matrix: ${{ steps.pair.outputs.matrix }}
       execution: ${{ steps.event.outputs.execution }}
       target: ${{ steps.event.outputs.target }}
       formal: ${{ steps.event.outputs.formal }}
@@ -43,26 +50,67 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: event
         run: python -I scripts/direct_event.py web
+      - name: Read default pairing or verify legacy recipe
+        if: steps.event.outputs.web == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ steps.event.outputs.execution }}
+          path: product
+          sparse-checkout: docs/ci/web-compat.json
+          sparse-checkout-cone-mode: false
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - id: pair
+        env:
+          PRODUCT: ${{ steps.event.outputs.execution }}
+          WEB: ${{ steps.event.outputs.web }}
+        run: python -I scripts/direct_event.py pair
   web:
     needs: admit
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.profile }}
-    environment: emo-product-source-direct-readonly
+    environment: ${{ matrix.environment }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-latest, profile: linux-web}
-          - {os: windows-latest, profile: windows-web}
-          - {os: windows-latest, profile: windows-owning-runtime}
+      matrix: ${{ fromJSON(needs.admit.outputs.matrix) }}
     steps:
-      - name: Check out the private product, read only
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/direct_event.py
+          sparse-checkout-cone-mode: false
+      - name: Check out product for legacy or owning Runtime only
+        if: needs.admit.outputs.web == '' || matrix.profile == 'windows-owning-runtime'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jsdfhasuh/emo_master
           ref: ${{ needs.admit.outputs.execution }}
+          path: product
           ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Check out pinned Web
+        if: needs.admit.outputs.web != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master_web
+          ref: ${{ needs.admit.outputs.web }}
+          path: web
+          ssh-key: ${{ secrets.EMO_WEB_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - id: sdk
+        if: needs.admit.outputs.web != ''
+        run: python -I scripts/direct_event.py sdk
+      - name: Fetch SDK from read-only private tag
+        if: needs.admit.outputs.web != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master_web
+          ref: refs/tags/${{ steps.sdk.outputs.tag }}
+          path: sdk
+          ssh-key: ${{ secrets.EMO_WEB_SOURCE_DEPLOY_KEY }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -74,21 +122,38 @@ jobs:
       - name: Run actual browser, wheel or owning Runtime checks; do not upload private outputs
         shell: bash
         env:
+          WEB: ${{ needs.admit.outputs.web }}
+          ASSET: ${{ steps.sdk.outputs.asset }}
+          DIGEST: ${{ steps.sdk.outputs.digest }}
+          SOURCE: ${{ steps.sdk.outputs.source }}
           EXPECTED: ${{ needs.admit.outputs.execution }}
           PROFILE: ${{ matrix.profile }}
           FULL: ${{ runner.os == 'Linux' || needs.admit.outputs.suite == 'full' }}
         run: |
           set -eu
-          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          if [ -z "$WEB" ] || [ "$PROFILE" = windows-owning-runtime ]; then
+            test "$(git -C product rev-parse HEAD)" = "$EXPECTED"
+            export EMO_WEB_PRODUCT_ROOT="$GITHUB_WORKSPACE/product"
+          fi
+          if [ -n "$WEB" ]; then
+            test "$(git -C web rev-parse HEAD)" = "$WEB"
+            echo "$DIGEST  sdk/$ASSET" | sha256sum -c -
+            cd web
+          else
+            cd product
+          fi
           summary="$GITHUB_STEP_SUMMARY"
           unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
+          if [ -n "$WEB" ]; then
+            python web_panel/scripts/sync_sdk.py --archive "../sdk/$ASSET" >"$RUNNER_TEMP/sdk.log" 2>&1
+          fi
           if [ "$PROFILE" = windows-owning-runtime ]; then
             bash web_panel/scripts/ci_owning_runtime.sh >"$RUNNER_TEMP/owning.log" 2>&1
           else
             mode=platform; if [ "$FULL" = true ]; then mode=full; fi
             bash web_panel/scripts/ci_web_checks.sh "$mode" >"$RUNNER_TEMP/web.log" 2>&1
           fi
-          echo "Passed: $PROFILE on $EXPECTED" >> "$summary"
+          echo "Passed: $PROFILE P=$EXPECTED W=$WEB S=$SOURCE C=$GITHUB_SHA SDK=$DIGEST" >> "$summary"
   summary:
     needs: [admit, web]
     if: >-

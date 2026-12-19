@@ -1,6 +1,7 @@
 # 公共 CI
 
-本仓只保留 `ci-source.yml`、`ci-web.yml`、`ci-package.yml`。固定产品仓、明确产品 SHA；测试仅按名使用只读部署 Key，检出不保留凭据。不发布、也不上传私有包及密文。
+本仓保留 `ci-source.yml`、`ci-web.yml`、`ci-package.yml` 三个入口，验证由人手动触发。Source 与验包填写产品 SHA。Web 单填 web_sha 跑 Linux 和 Windows full，追加 product_sha 联验 Windows 软件 Runtime。单填产品提交按配对或完整旧版配方执行。
+独立组使用仅限 main 的 emo-web-source-direct-readonly 环境。Web 和 SDK 标签共用 Web 私仓只读部署 Key，联合组在产品只读环境按仓使用对应 Key。检出不保留凭据，校验锁定摘要后离线同步。禁止上传私有包和原始输出。
 
 正式派发只在受保护 main 和受信账号下处理。Source 先核对产品范围脚本的测试，再按原 Push 或 PR 事件决定是否需重型回归。Web 验 Push 目标或 PR merge；Designer 验 PR head。单独 summary 只读作业结果，在受保护环境中使用既有 CI 服务凭据，仅调用状态接口写回 Push 目标或 PR merge。手动或取消的运行不得写正式状态。
 

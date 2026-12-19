@@ -1,11 +1,14 @@
 """Boundaries of the actual public entries; these checks do not substitute for a Windows build."""
 from pathlib import Path
 import unittest
+import sys
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOWS = ROOT / ".github" / "workflows"
+sys.path.insert(0, str(ROOT / "scripts"))
+from direct_event import web_matrix
 
 
 def read(path):
@@ -50,10 +53,25 @@ class DirectRouteContracts(unittest.TestCase):
 
     def testWebPreservesLinuxWindowsAndOwningRuntime(self):
         job = read(FLOWS / "ci-web.yml")["jobs"]["web"]
-        profiles = {(row["profile"], row["os"]) for row in job["strategy"]["matrix"]["include"]}
+        self.assertIn("needs.admit.outputs.matrix", job["strategy"]["matrix"])
+        rows = web_matrix("a"*40, "b"*40)["include"]
+        profiles = {(row["profile"], row["os"]) for row in rows}
         self.assertEqual(profiles, {("linux-web", "ubuntu-latest"), ("windows-web", "windows-latest"),
                                     ("windows-owning-runtime", "windows-latest")})
-        self.assertEqual(job["environment"], "emo-product-source-direct-readonly")
+        self.assertEqual(job["environment"], "${{ matrix.environment }}")
+        self.assertEqual(web_matrix("", "b"*40)["include"], rows[:2])
+        self.assertTrue(all(row["environment"] == "emo-web-source-direct-readonly" for row in rows[:2]))
+        self.assertEqual(rows[2]["environment"], "emo-product-source-direct-readonly")
+        self.assertTrue(all(row["environment"] == "emo-product-source-direct-readonly"
+                            for row in web_matrix("a"*40, "")["include"]))
+        product = job["steps"][1]
+        self.assertIn("needs.admit.outputs.web == '' || matrix.profile == 'windows-owning-runtime'", product["if"])
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                self.assertFalse(step["with"]["persist-credentials"])
+        self.assertIn("refs/tags/", job["steps"][4]["with"]["ref"])
+        self.assertIn("sha256sum -c", job["steps"][-1]["run"])
+        self.assertIn("sync_sdk.py --archive", job["steps"][-1]["run"])
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
         self.assertIn("ci_owning_runtime.sh", job["steps"][-1]["run"])
