@@ -103,6 +103,20 @@ jobs:
       - id: sdk
         if: needs.admit.outputs.web != ''
         run: python -I scripts/direct_event.py sdk
+      - name: Record resolved inputs
+        env:
+          PROFILE: ${{ matrix.profile }}
+          PRODUCT: ${{ needs.admit.outputs.execution }}
+          WEB: ${{ needs.admit.outputs.web }}
+          SDK: ${{ steps.sdk.outputs.tag }}
+          SOURCE: ${{ steps.sdk.outputs.source }}
+          DIGEST: ${{ steps.sdk.outputs.digest }}
+        shell: bash
+        run: |
+          echo "$PROFILE · product=${PRODUCT:-none} · Web=${WEB:-legacy} · CI=$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$WEB" ]; then
+            echo "$SDK · source=$SOURCE · SHA256=$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Fetch SDK from read-only private tag
         if: needs.admit.outputs.web != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -119,7 +133,8 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Run actual browser, wheel or owning Runtime checks; do not upload private outputs
+      - name: Run actual browser, wheel or owning Runtime checks
+        id: checks
         shell: bash
         env:
           WEB: ${{ needs.admit.outputs.web }}
@@ -145,15 +160,41 @@ jobs:
           summary="$GITHUB_STEP_SUMMARY"
           unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
           if [ -n "$WEB" ]; then
+            echo "Synchronizing SDK"
             python web_panel/scripts/sync_sdk.py --archive "../sdk/$ASSET" >"$RUNNER_TEMP/sdk.log" 2>&1
           fi
           if [ "$PROFILE" = windows-owning-runtime ]; then
+            echo "Running Windows software Runtime integration"
             bash web_panel/scripts/ci_owning_runtime.sh >"$RUNNER_TEMP/owning.log" 2>&1
           else
             mode=platform; if [ "$FULL" = true ]; then mode=full; fi
+            echo "Running Web checks ($mode)"
             bash web_panel/scripts/ci_web_checks.sh "$mode" >"$RUNNER_TEMP/web.log" 2>&1
           fi
           echo "Passed: $PROFILE P=$EXPECTED W=$WEB S=$SOURCE C=$GITHUB_SHA SDK=$DIGEST" >> "$summary"
+      - name: Fetch trusted Web error formatter
+        if: failure() && steps.checks.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+          sparse-checkout: scripts/diagnostics.py
+          sparse-checkout-cone-mode: false
+      - name: Explain failed Web phase
+        if: failure() && steps.checks.outcome == 'failure'
+        shell: bash
+        env:
+          EMO_PRODUCT_SHA: ${{ needs.admit.outputs.execution }}
+          PLATFORM: ${{ matrix.profile }}
+        run: |
+          for stage in owning web sdk; do
+            if test -f "$RUNNER_TEMP/$stage.log"; then
+              python -I controller/scripts/diagnostics.py "$stage"
+              exit
+            fi
+          done
+          echo "Check product, Web revision or SDK digest verification above." >> "$GITHUB_STEP_SUMMARY"
   summary:
     needs: [admit, web]
     if: >-

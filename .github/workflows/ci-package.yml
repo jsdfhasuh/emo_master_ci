@@ -1,5 +1,5 @@
 name: Windows package validation
-run-name: Windows package validation · ${{ github.event.client_payload.target || inputs.product_sha }}
+run-name: Windows package validation · ${{ github.event.client_payload.target || inputs.product_sha }} · ${{ inputs.package_target || github.event.client_payload.package_target || 'designer' }}
 on:
   repository_dispatch:
     types: [emo-package]
@@ -47,6 +47,11 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: event
         run: python -I scripts/direct_event.py package
+      - name: Record BuildOnly inputs
+        env:
+          BUILD: ${{ steps.event.outputs.package }}
+          SOURCE: ${{ steps.event.outputs.execution }}
+        run: echo "Windows BuildOnly · $BUILD at $SOURCE · CI $GITHUB_SHA · builder d7628a7d6eaf47593a193048c61f3caa35b0bba0" >> "$GITHUB_STEP_SUMMARY"
   package:
     needs: admit
     uses: jsdfhasuh/python_build_scripts/.github/workflows/windows-package-mainline-v2.yml@d7628a7d6eaf47593a193048c61f3caa35b0bba0
@@ -60,6 +65,7 @@ jobs:
     needs: [admit, package]
     if: ${{ !cancelled() && needs.admit.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions: {contents: read, actions: read}
     steps:
       - name: Confirm the native Windows job actually built and verified this exact target
         env:
@@ -69,10 +75,19 @@ jobs:
           VERIFIED_SHA: ${{ needs.package.outputs.verified_sha }}
           VERIFIED_TARGET: ${{ needs.package.outputs.verified_target }}
         run: |
+          echo "Windows $TARGET at $SOURCE · job $RESULT · verified ${VERIFIED_TARGET:-none} ${VERIFIED_SHA:-none}" >> "$GITHUB_STEP_SUMMARY"
           test "$RESULT" = success
           test "$VERIFIED_SHA" = "$SOURCE"
           test "$VERIFIED_TARGET" = "$TARGET"
           echo "Verified $VERIFIED_TARGET on Windows at $VERIFIED_SHA; no package uploaded" >> "$GITHUB_STEP_SUMMARY"
+      - name: Locate failing upstream build step
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "See [Windows job and build phases]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT)." >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("package /")) | .html_url, (.steps[] | select(.conclusion != "skipped") | "    \(.started_at) to \(.completed_at)  \(.name)  \(.conclusion)")' >> "$GITHUB_STEP_SUMMARY"
   summary:
     needs: [admit, verify]
     if: >-
