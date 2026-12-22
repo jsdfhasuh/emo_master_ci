@@ -8,7 +8,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 FLOWS = ROOT / ".github" / "workflows"
 sys.path.insert(0, str(ROOT / "scripts"))
-from direct_event import web_matrix
+
+from direct_event import web_matrix  # noqa: E402  (workflow scripts are standalone)
 
 
 def read(path):
@@ -69,13 +70,16 @@ class DirectRouteContracts(unittest.TestCase):
         for step in job["steps"]:
             if step.get("uses", "").startswith("actions/checkout@"):
                 self.assertFalse(step["with"]["persist-credentials"])
-        self.assertIn("refs/tags/", job["steps"][4]["with"]["ref"])
-        self.assertIn("sha256sum -c", job["steps"][-1]["run"])
-        self.assertIn("sync_sdk.py --archive", job["steps"][-1]["run"])
+        sdk = next(step["with"] for step in job["steps"] if step.get("with", {}).get("path") == "sdk")
+        self.assertIn("refs/tags/", sdk["ref"])
+        checks = next(step["run"] for step in job["steps"] if step.get("id") == "checks")
+        self.assertIn("sha256sum -c", checks)
+        self.assertIn("sync_sdk.py --archive", checks)
+        self.assertIn("diagnostics.py", job["steps"][-1]["run"])
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
-        self.assertIn("ci_owning_runtime.sh", job["steps"][-1]["run"])
-        self.assertIn("ci_web_checks.sh", job["steps"][-1]["run"])
+        self.assertIn("ci_owning_runtime.sh", checks)
+        self.assertIn("ci_web_checks.sh", checks)
         self.assertNotIn("upload-artifact", str(job))
 
     def testPackageIsPinnedReadOnlyAndSkippedBuildCannotPassVerification(self):

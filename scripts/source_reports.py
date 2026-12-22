@@ -1,6 +1,7 @@
 """Publish only anonymous coverage fields. Reuse a report only for its latest real job."""
 import argparse
 from collections import Counter
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,31 @@ def save(path, value):
     path.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
 
 
-def select(downloads, destination, jobs, attempt, sha, suite):
+def timestamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def executions(history, attempts):
+    """A retry also returns new job IDs for successful work completed before that retry."""
+    actual = {}
+    for n, job in sorted(history.items()):
+        if job["conclusion"] != "success" or n == 1:
+            actual[n] = job
+            continue
+        start = timestamp(attempts[n]["run_started_at"])
+        began, ended = timestamp(job["started_at"]), timestamp(job["completed_at"])
+        if began >= start and ended >= began:
+            actual[n] = job
+            continue
+        previous = actual[max(actual)] if actual else None
+        if (ended >= start or not previous or not job.get("runner_id")
+                or any(previous[k] != job[k] for k in ("started_at", "completed_at", "runner_id", "conclusion"))):
+            raise ValueError("Cannot verify carried job")
+        # A carried row does not change the producer, even across multiple retries.
+    return actual[max(actual)] if actual else None
+
+
+def select(downloads, destination, jobs, attempt, sha, suite, attempts=(), run_id=None):
     """jobs comes from this run's filter=all API, including earlier attempts."""
     if attempt < 1:
         raise ValueError("Invalid workflow attempt")
@@ -53,50 +78,75 @@ def select(downloads, destination, jobs, attempt, sha, suite):
                     print(line, file=stream)
         raise ValueError(note)
 
-    latest = {}
-    seen = set()
+    history = {name: {} for name in expected}
+    starts = {}
+    for row in attempts:
+        n = row["run_attempt"]
+        if (row["id"] != run_id or n in starts or not 1 <= n <= attempt
+                or row["head_sha"] != attempts[0]["head_sha"]):
+            raise ValueError("Wrong workflow attempt metadata")
+        starts[n] = row
     for job in jobs:
         name = job["name"]
         if name not in expected:
             continue
         n = job["run_attempt"]
-        if type(n) is not int or not 1 <= n <= attempt or (name, n) in seen:
+        if run_id is not None and job.get("run_id") != run_id:
+            fail_shards("Wrong workflow run", [name])
+        if type(n) is not int or not 1 <= n <= attempt or n in history[name]:
             fail_shards("Invalid or duplicate job attempt", [name])
-        seen.add((name, n))
-        if name not in latest or n > latest[name]["run_attempt"]:
-            latest[name] = job
-    bad = [name for name in expected if latest.get(name, {}).get("conclusion") != "success"]
-    if bad:
-        fail_shards("Missing or unsuccessful latest job(s)", bad)
-    rows = []
+        history[name][n] = job
+
     directories = [d.name for d in downloads.iterdir() if d.is_dir()] if downloads.is_dir() else []
+    rows, errors = [], {}
     for name, (platform, shard) in expected.items():
-        n = latest[name]["run_attempt"]
         prefix = f"source-shard-{platform}-{shard}-"
-        artifact_attempts = [int(d[len(prefix):]) for d in directories if d.startswith(prefix) and d[len(prefix):].isdigit()]
-        if artifact_attempts and max(artifact_attempts) > n:
-            fail_shards("A newer report has no matching job", [name])
-        # An expired or missing report for the latest job cannot fall back to older green.
-        path = downloads / f"source-shard-{platform}-{shard}-{n}" / "ci-shard.json"
-        if not path.is_file():
-            fail_shards(f"Missing report from attempt {n}; rerun the full workflow", [name])
+        found = sorted(int(d[len(prefix):]) for d in directories
+                       if d.startswith(prefix) and d[len(prefix):].isdigit())
+        error, count = "", "—"
         try:
-            report = checked(json.loads(path.read_text(encoding="utf-8")), platform, shard, sha, suite)
-        except (OSError, KeyError, TypeError, ValueError):
-            fail_shards(f"Invalid anonymous coverage report from attempt {n}", [name])
-        if report["exitstatus"] or "failed" in report["outcomes"].values():
-            fail_shards(f"Latest report failed in attempt {n}", [name])
-        save(destination / platform / (shard + ".json"), report)
-        counts = Counter(report["outcomes"].values())
-        rows.append(f"| {platform}/{shard} | {n} ({'executed' if n == attempt else 'reused'}) | "
-                    f"{len(report['selected'])} | {counts['passed']} | {counts['skipped']} |")
-    message = (f"Source shard reports for {sha} ({suite}), workflow attempt {attempt}.\n\n"
-               "| Platform/shard | Attempt | Selected | Passed | Skipped |\n|---|---|---:|---:|---:|\n"
-               + "\n".join(rows) + "\n")
+            job = executions(history[name], starts)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            job = None
+            error = "Cannot verify execution history"
+        n = job["run_attempt"] if job else None
+        source = f"{n} ({'executed' if n == attempt else 'reused'})" if n else "unknown"
+        if job and job.get("started_at"):
+            source += f" {job['started_at']} – {job.get('completed_at')}"
+        state = job["conclusion"] if job else "missing"
+        path = downloads / f"{prefix}{n}" / "ci-shard.json"
+        if state != "success":
+            error = error or "Missing or unsuccessful latest job(s)"
+        elif found and found[-1] > n:
+            error = "A newer report has no matching job"
+        elif not path.is_file():
+            error = f"Missing report from attempt {n}; check download or rerun the affected shard"
+        else:
+            try:
+                report = checked(json.loads(path.read_text(encoding="utf-8")), platform, shard, sha, suite)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                error = f"Invalid anonymous coverage report from attempt {n}"
+            else:
+                if report["exitstatus"] or "failed" in report["outcomes"].values():
+                    error = f"Latest report failed in attempt {n}"
+                else:
+                    save(destination / platform / (shard + ".json"), report)
+                    counts = Counter(report["outcomes"].values())
+                    count = f"{len(report['selected'])} / {counts['passed']} / {counts['skipped']}"
+        if error:
+            errors.setdefault(error, []).append(name)
+        rows.append(f"| {platform}/{shard} | {source} | {state} | {prefix}{n or '?'} | "
+                    f"{', '.join(map(str, found)) or '—'} | {error or count} |")
+    message = (f"Source reports for {sha} ({suite}), workflow attempt {attempt}.\n\n"
+               "| Group | Producer | Job | Expected report | Received attempts | Selected / passed / skipped or problem |\n"
+               "|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
     print(message)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as stream:
             stream.write(message)
+    if errors:
+        reason = next(iter(errors))
+        fail_shards(reason, errors[reason])
 
 
 def main():
@@ -110,6 +160,8 @@ def main():
     parser.add_argument("--shard")
     parser.add_argument("--attempt", type=int)
     parser.add_argument("--jobs", type=Path)
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--attempts", type=Path)
     args = parser.parse_args()
     if not re.fullmatch("[0-9a-f]{40}", args.sha):
         raise ValueError("Invalid product SHA")
@@ -119,7 +171,10 @@ def main():
         save(args.output, checked(json.loads(args.source.read_text(encoding="utf-8")), args.platform, args.shard, args.sha, args.suite))
     else:
         jobs = [job for page in json.loads(args.jobs.read_text(encoding="utf-8")) for job in page["jobs"]]
-        select(args.source, args.output, jobs, args.attempt, args.sha, args.suite)
+        attempts = json.loads(args.attempts.read_text(encoding="utf-8")) if args.attempts else []
+        if any(row["head_sha"] != os.environ.get("GITHUB_SHA", row["head_sha"]) for row in attempts):
+            raise ValueError("Attempt is from a different workflow revision")
+        select(args.source, args.output, jobs, args.attempt, args.sha, args.suite, attempts, args.run_id)
 
 
 if __name__ == "__main__":
