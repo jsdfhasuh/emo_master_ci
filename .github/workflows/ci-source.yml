@@ -1,5 +1,5 @@
 name: Source
-run-name: Source · ${{ github.event.client_payload.target || inputs.product_sha || github.ref }} · ${{ inputs.suite || github.event.client_payload.suite || 'daily' }}
+run-name: Source · ${{ github.event.client_payload.target || inputs.product_sha || github.ref }} · ${{ inputs.suite || github.event.client_payload.suite || 'daily' }} ${{ inputs.base_sha }} ${{ inputs.layout }}
 on:
   pull_request:
     branches: [main]
@@ -14,8 +14,17 @@ on:
       suite:
         description: Source test suite
         type: choice
-        options: [full, daily]
+        options: [full, daily, quick]
         default: full
+      base_sha:
+        description: Exact comparison SHA for quick only (no base means full)
+        type: string
+        required: false
+      layout:
+        description: Shard layout for complete checks
+        type: choice
+        options: [auto, legacy6]
+        default: auto
 permissions:
   contents: read
 # A delayed dispatch for an older product commit must not cancel a newer commit.
@@ -67,12 +76,19 @@ jobs:
     environment: emo-product-source-direct-readonly
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
+      layout: ${{ steps.select.outputs.layout }}
+      matrix: ${{ steps.select.outputs.matrix }}
+      suite: ${{ steps.select.outputs.suite }}
+      mode: ${{ steps.select.outputs.mode }}
+      count: ${{ steps.select.outputs.count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          sparse-checkout: scripts/source_scope.py
+          sparse-checkout: |
+            scripts/source_scope.py
+            scripts/source_reports.py
           sparse-checkout-cone-mode: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -103,6 +119,8 @@ jobs:
           BASE: ${{ needs.admit.outputs.base }}
           FORCE_FULL: ${{ needs.admit.outputs.force_full }}
           BASE_READY: ${{ steps.base.outcome }}
+          LAYOUT: ${{ inputs.layout }}
+          SUITE: ${{ needs.admit.outputs.suite }}
         run: python -I scripts/source_scope.py
 
   static:
@@ -149,7 +167,7 @@ jobs:
         if: failure() && (steps.deps.outcome == 'failure' || steps.checks.outcome == 'failure')
         env:
           EMO_PRODUCT_SHA: ${{ needs.admit.outputs.execution }}
-          SUITE: ${{ needs.admit.outputs.suite }}
+          SUITE: ${{ needs.scope.outputs.suite }}
         run: python -I controller/scripts/diagnostics.py ${{ steps.deps.outcome == 'failure' && 'static-deps' || 'static' }} --build build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: "!cancelled() && steps.diagnose.outcome == 'success'"
@@ -162,23 +180,19 @@ jobs:
   shards:
     name: shard/${{ matrix.platform }}/${{ matrix.shard }}
     needs: [admit, scope]
-    if: needs.scope.outputs.run_full == 'true'
+    if: needs.scope.outputs.run_full == 'true' || needs.scope.outputs.mode == 'quick'
     runs-on: ${{ matrix.os }}
     environment: emo-product-source-direct-readonly
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-latest, platform: linux, shard: runtime}
-          - {os: ubuntu-latest, platform: linux, shard: other}
-          - {os: windows-latest, platform: windows, shard: runtime-1}
-          - {os: windows-latest, platform: windows, shard: runtime-2}
-          - {os: windows-latest, platform: windows, shard: designer-1}
-          - {os: windows-latest, platform: windows, shard: designer-2}
+      matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
     env:
       EMO_PRODUCT_SHA: ${{ needs.admit.outputs.execution }}
-      SUITE: ${{ needs.admit.outputs.suite }}
+      SUITE: ${{ needs.scope.outputs.suite }}
+      LAYOUT: ${{ needs.scope.outputs.layout }}
+      BASE: ${{ needs.admit.outputs.base }}
+      QUICK_COUNT: ${{ needs.scope.outputs.count }}
       PLATFORM: ${{ matrix.platform }}
       SHARD: ${{ matrix.shard }}
       QT_QPA_PLATFORM: ${{ matrix.platform == 'windows' && 'windows' || 'offscreen' }}
@@ -216,6 +230,17 @@ jobs:
           }
           python -c "import emo_master; from PySide2.QtWidgets import QApplication; app=QApplication([]); g=app.primaryScreen().geometry(); assert app.platformName()=='windows' and g.width()>=1920 and g.height()>=1080" *> "$env:RUNNER_TEMP/display.log"
           exit $LASTEXITCODE
+      - name: Fetch quick comparison revision
+        if: needs.scope.outputs.mode == 'quick'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master
+          ref: ${{ needs.admit.outputs.base }}
+          path: base
+          ssh-key: ${{ secrets.EMO_PRODUCT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: /.gitattributes
+          sparse-checkout-cone-mode: false
       - name: Run the actual pytest shard
         id: tests
         shell: bash
@@ -223,7 +248,14 @@ jobs:
         run: |
           set -eu
           unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY
-          python scripts/ci_check.py --public --pytest-only --platform "$PLATFORM" --suite "$SUITE" --shard "$SHARD" >"$RUNNER_TEMP/pytest.log" 2>&1
+          if [ "$SUITE" = quick ]; then
+            git fetch --quiet --no-tags --depth=1 "$(python -c 'from pathlib import Path; print(Path("../base").resolve().as_uri())')" "$BASE"
+            python scripts/ci_check.py --public --quick --base "$BASE" >"$RUNNER_TEMP/pytest.log" 2>&1
+          else
+            flags=()
+            if [ "$LAYOUT" != legacy6 ]; then flags+=(--layout "$LAYOUT"); fi
+            python scripts/ci_check.py --public --pytest-only --platform "$PLATFORM" --suite "$SUITE" --shard "$SHARD" "${flags[@]}" >"$RUNNER_TEMP/pytest.log" 2>&1
+          fi
       - name: Fetch the trusted public report filter after product code has finished
         id: filter
         if: "!cancelled() && (failure() || steps.tests.outcome == 'success')"
@@ -250,14 +282,14 @@ jobs:
           if-no-files-found: error
       - name: Extract anonymous case IDs and outcomes only
         id: export
-        if: "!cancelled() && steps.filter.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')"
+        if: "!cancelled() && needs.scope.outputs.run_full == 'true' && steps.filter.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')"
         shell: bash
         run: |
           if ! test -f product/build/ci-shard.json; then
             echo "No final test manifest. Check the preceding test step and its diagnostic attachment." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          python -I controller/scripts/source_reports.py export --sha "$EMO_PRODUCT_SHA" --suite "$SUITE" \
+          python -I controller/scripts/source_reports.py export --sha "$EMO_PRODUCT_SHA" --suite "$SUITE" --layout "$LAYOUT" \
             --platform "$PLATFORM" --shard "$SHARD" --source product/build/ci-shard.json --output safe/ci-shard.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: "!cancelled() && steps.export.outcome == 'success'"
@@ -266,6 +298,14 @@ jobs:
           path: safe/ci-shard.json
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "success() && steps.export.outcome == 'success' && needs.scope.outputs.layout != 'legacy6'"
+        continue-on-error: true
+        with:
+          name: source-timing-${{ matrix.platform }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: safe/ci-shard.timing.json
+          retention-days: 7
+          if-no-files-found: warn
 
   coverage:
     needs: [admit, scope, static, shards]
@@ -277,7 +317,8 @@ jobs:
       problems: ${{ steps.reconcile.outputs.problems }}
     env:
       TARGET: ${{ needs.admit.outputs.execution }}
-      SUITE: ${{ needs.admit.outputs.suite }}
+      SUITE: ${{ needs.scope.outputs.suite }}
+      LAYOUT: ${{ needs.scope.outputs.layout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -325,14 +366,16 @@ jobs:
           test "$(git -C product rev-parse HEAD)" = "$TARGET"
           echo "Static: $STATIC. Report download: $DOWNLOAD." >> "$GITHUB_STEP_SUMMARY"
           rc=0
-          python -I scripts/source_reports.py select --sha "$TARGET" --suite "$SUITE" \
+          flags=()
+          if [ "$LAYOUT" != legacy6 ]; then flags+=(--layout "$LAYOUT"); fi
+          python -I scripts/source_reports.py select --sha "$TARGET" --suite "$SUITE" --layout "$LAYOUT" \
             --source downloads --output selected --attempt "$GITHUB_RUN_ATTEMPT" --jobs jobs.json \
             --run-id "$GITHUB_RUN_ID" --attempts attempts.json || rc=1
           test "$DOWNLOAD" = success || rc=1
           for platform in linux windows; do
             if ! env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
                 python -I product/scripts/ci_shard_summary.py --platform "$platform" --suite "$SUITE" \
-                --sha "$TARGET" --reports "selected/$platform" >"$RUNNER_TEMP/coverage-$platform.log" 2>&1; then
+                --sha "$TARGET" "${flags[@]}" --reports "selected/$platform" >"$RUNNER_TEMP/coverage-$platform.log" 2>&1; then
               rc=1
               python -I scripts/diagnostics.py "coverage-$platform"
             else
