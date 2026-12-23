@@ -44,16 +44,30 @@ class SourceLayouts(unittest.TestCase):
         file = self.root / "scripts/ci_source_layout.json"
         file.parent.mkdir()
         self.assertEqual(capabilities(self.root, "auto", True), ("legacy6", False))
+        with self.assertRaises(ValueError):
+            capabilities(self.root, "weighted11", True)
         declaration = dict(version=1, layouts=list(LAYOUTS), quick=True)
         file.write_text(json.dumps(declaration))
         self.assertEqual(capabilities(self.root, "auto", True), ("balanced7", True))
         self.assertEqual(capabilities(self.root, "legacy6", True), ("legacy6", True))
         self.assertEqual(capabilities(self.root, "auto", False), ("legacy6", False))
-        for name, size in (("legacy6", 6), ("balanced7", 7), ("focused8", 8)):
+        for name, size in (("legacy6", 6), ("balanced7", 7), ("focused8", 8), ("weighted11", 11)):
             rows = matrix(name)["include"]
             self.assertEqual(len({(r["platform"], r["shard"]) for r in rows}), size)
             self.assertEqual({r["os"] for r in rows}, {"ubuntu-latest", "windows-latest"})
             self.assertEqual(len(matrix(name, True)["include"]), 2)
+        for suite in ("daily", "quick"):
+            self.assertEqual(capabilities(self.root, "auto", True, suite), ("balanced7", True))
+        for mode in ("balanced7", "weighted11"):
+            self.assertEqual(capabilities(self.root, mode, True, "full"), (mode, True))
+            for manual, suite in ((False, "full"), (True, "quick"), (True, "daily")):
+                with self.assertRaises(ValueError):
+                    capabilities(self.root, mode, manual, suite)
+        declaration["layouts"].remove("weighted11")
+        file.write_text(json.dumps(declaration))
+        self.assertEqual(capabilities(self.root, "auto", True), ("balanced7", True))
+        with self.assertRaises(ValueError):
+            capabilities(self.root, "weighted11", True)
         declaration["layouts"].append("private-runner")
         file.write_text(json.dumps(declaration))
         with self.assertRaises(ValueError):
