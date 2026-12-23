@@ -63,22 +63,49 @@ class SourceReportsTest(unittest.TestCase):
             for s in shards:
                 self.add_job(p, s, 1, "success", True)
 
-    def add_job(self, p, s, n, conclusion, artifact):
+    def add_job(self, p, s, n, conclusion, artifact, layout="legacy6"):
         self.jobs.append(dict(name=f"shard/{p}/{s}", run_attempt=n, conclusion=conclusion,
                               runner_id=100+n, run_id=123, started_at=f"2026-12-22T0{n}:01:00Z",
                               completed_at=f"2026-12-22T0{n}:15:00Z"))
         key = hashlib.sha256(f"{p}-{s}-{n}".encode()).hexdigest()
         data = dict(schema=2, product_sha=self.sha, platform=p, suite="daily", shard=s, exitstatus=0,
                     collected=[key], eligible=[key], selected=[key], outcomes={key: "passed"})
+        if layout != "legacy6":
+            data.update(schema=3, layout=layout, suite="full")
         if artifact:
             save(self.downloads / f"source-shard-{p}-{s}-{n}" / "ci-shard.json", data)
         return data
 
-    def select(self, attempt):
+    def select(self, attempt, layout="legacy6"):
         with contextlib.redirect_stdout(io.StringIO()), patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}):
             attempts = [dict(id=123, run_attempt=n, head_sha="a"*40, run_started_at=f"2026-12-22T0{n}:00:00Z")
                         for n in range(2, attempt+1)]
-            select(self.downloads, self.selected, self.jobs, attempt, self.sha, "daily", attempts, 123)
+            suite = "daily" if layout == "legacy6" else "full"
+            select(self.downloads, self.selected, self.jobs, attempt, self.sha, suite, attempts, 123, layout)
+
+    def test_full_layout_replaces_only_the_actual_retry(self):
+        from source_reports import LAYOUTS
+        for layout in ("balanced7", "weighted11"):
+            with self.subTest(layout=layout):
+                self.jobs = []
+                self.downloads = self.downloads.parent / layout
+                self.selected = self.selected.parent / (layout + "-selected")
+                for p, shards in LAYOUTS[layout].items():
+                    for s in shards:
+                        status = "failure" if (p, s) == ("windows", "runtime-1") else "success"
+                        self.add_job(p, s, 1, status, True, layout)
+                carried = [dict(row, run_attempt=2) for row in self.jobs if row["conclusion"] == "success"]
+                self.jobs.extend(carried)
+                new = self.add_job("windows", "runtime-1", 2, "success", True, layout)
+                self.select(2, layout)
+                self.assertEqual(json.loads((self.selected / "windows/runtime-1.json").read_text()), new)
+                self.assertEqual(len(list(self.selected.glob("*/*.json"))), len(carried) + 1)
+                self.add_job("windows", "runtime-1", 3, "failure", False, layout)
+                with self.assertRaisesRegex(ValueError, "unsuccessful"):
+                    self.select(3, layout)
+                self.jobs[-1]["conclusion"] = "success"
+                with self.assertRaisesRegex(ValueError, "Missing report"):
+                    self.select(3, layout)
 
     def test_carried_jobs_have_new_ids_and_attempts_but_old_execution_times(self):
         self.jobs[0]["conclusion"] = "failure"

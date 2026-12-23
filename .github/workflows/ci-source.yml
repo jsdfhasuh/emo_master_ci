@@ -21,9 +21,9 @@ on:
         type: string
         required: false
       layout:
-        description: Shard layout for complete checks
+        description: Shard layout (balanced7 and weighted11 overrides require full)
         type: choice
-        options: [auto, legacy6]
+        options: [auto, legacy6, balanced7, weighted11]
         default: auto
 permissions:
   contents: read

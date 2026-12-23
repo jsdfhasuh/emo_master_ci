@@ -11,10 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from source_reports import LAYOUTS, matrix
 
 
-def capabilities(root, mode, manual):
-    if mode not in ("auto", "legacy6"):
+def capabilities(root, mode, manual, suite="full"):
+    if mode not in ("auto", "legacy6", "balanced7", "weighted11"):
         raise ValueError("Invalid layout override")
     path = root / "scripts/ci_source_layout.json"
+    explicit = mode in ("balanced7", "weighted11")
+    if explicit and (not manual or suite != "full" or not path.is_file()):
+        raise ValueError("This layout requires a supported manual full run")
     if not manual or not path.is_file():
         return "legacy6", False
     data = json.loads(path.read_bytes())
@@ -22,7 +25,9 @@ def capabilities(root, mode, manual):
     if (data["version"] != 1 or not isinstance(names, list) or "legacy6" not in names
             or not set(names) <= LAYOUTS.keys() or type(data["quick"]) is not bool):
         raise ValueError("Invalid product capabilities")
-    layout = "balanced7" if mode == "auto" and "balanced7" in names else "legacy6"
+    if explicit and mode not in names:
+        raise ValueError("Unsupported product layout")
+    layout = mode if mode != "auto" else ("balanced7" if "balanced7" in names else "legacy6")
     return layout, data["quick"]
 
 
@@ -50,8 +55,9 @@ def main():
     base = os.environ["BASE"]
     ref = os.environ["PRODUCT_REF"]
     manual = original == "workflow_dispatch" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    layout, supported = capabilities(root, os.environ.get("LAYOUT") or "auto", manual)
     suite = os.environ.get("SUITE", "daily")
+    requested = os.environ.get("LAYOUT") or "auto"
+    layout, supported = capabilities(root, requested, manual, suite)
     quick = suite == "quick"
     if quick and not manual:
         raise ValueError("Quick requires manual Source")
@@ -97,8 +103,10 @@ def main():
         stream.write("matrix=" + json.dumps(matrix(layout, mode == "quick")) + "\n")
     why = "no Source tests executed" if mode == "passive" else "diagnostic only" if mode == "quick" else actual
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-        stream.write(f"{target}: requested {suite}, base {base or 'none'}, actual {why}, "
-                     f"layout {layout}, reason {reason}, quick files {count}. Scope contract passed.\n")
+        stream.write(f"Product {target}, CI {os.environ.get('GITHUB_SHA')}, "
+                     f"attempt {os.environ.get('GITHUB_RUN_ATTEMPT')}. Requested {suite}/{requested}, "
+                     f"base {base or 'none'}, actual {why}, layout {layout}, reason {reason}, "
+                     f"quick files {count}. Scope contract passed.\n")
 
 
 if __name__ == "__main__":

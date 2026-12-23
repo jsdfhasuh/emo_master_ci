@@ -12,6 +12,9 @@ HASH = re.compile("[0-9a-f]{64}")
 LAYOUTS = {
     "legacy6": SHARDS,
     "balanced7": dict(SHARDS, linux=("runtime", "other-1", "other-2")),
+    "weighted11": {"linux": ("general-1", "general-2", "designer-1", "designer-2"),
+                   "windows": ("runtime-1", "runtime-2", "runtime-3",
+                               "designer-1", "designer-2", "designer-3", "designer-4")},
     "focused8": {"linux": ("runtime", "other-1", "other-2"),
                  "windows": (*SHARDS["windows"], "runtime-focus")},
 }
