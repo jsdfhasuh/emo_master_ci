@@ -85,8 +85,15 @@ def commands(node, stage):
     if node:
         cmd.append("python -m pytest -vv --tb=long --timeout=120 --timeout-method=thread "
                    "-o faulthandler_timeout=60 -- " + shlex.quote(node))
-    cmd.append(f"python scripts/ci_check.py --pytest-only --platform {platform} "
-               f"--suite {env['SUITE']} --shard {env['SHARD']}")
+        cmd.append("python -m pytest -vv --tb=long --timeout=120 --timeout-method=thread "
+                   "-- " + shlex.quote(node.split("::", 1)[0]))
+    if env["SUITE"] == "quick":
+        cmd.append(f"python scripts/ci_check.py --quick --base {env['BASE']}")
+    else:
+        layout = env.get("LAYOUT", "legacy6")
+        flag = "" if layout == "legacy6" else " --layout " + layout
+        cmd.append(f"python scripts/ci_check.py --pytest-only --platform {platform} "
+                   f"--suite {env['SUITE']} --shard {env['SHARD']}{flag}")
     return "\n".join(cmd)
 
 
@@ -108,14 +115,19 @@ def diagnose(stage, build, temp, output):
             header += f"\nLast tool: {tools[-1]}"
             detail = clean(read(build / f"ci-{tools[-1]}.log"))
     if stage == "pytest":
-        activity, node = progress(build / "ci-shard.progress")
+        quick = env.get("SUITE") == "quick"
+        if quick:
+            build = build / "quick"
+            header += "\nDevelopment only. No coverage manifest."
+        else:
+            activity, node = progress(build / "ci-shard.progress")
         failures = read(build / "ci-failures.log")
         first = re.search(r"^\[ci-check\] (.+) \((setup|call|teardown)\)", failures, re.M)
         if first:
             node = first[1]
-        header += "\n" + junit(build / "ci-results.xml", output / "failures.xml")
+        header += "\n" + junit(build / ("results.xml" if quick else "ci-results.xml"), output / "failures.xml")
         header += "\nPer-test timeout: 120s (thread)"
-        if not (build / "ci-shard.json").is_file():
+        if not quick and not (build / "ci-shard.json").is_file():
             header += "\nNo final manifest. Last activity alone does not establish cause."
         if failures:
             detail = failures + "\n\nPytest output tail:\n" + detail[-24000:]

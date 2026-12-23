@@ -46,8 +46,13 @@ def resolve(route, name, event):
     elif source_event != "workflow_dispatch":
         raise ValueError("Unsupported product event")
     suite = payload.get("suite", "daily")
-    if suite not in ("daily", "full") or (source_event != "workflow_dispatch" and suite != "daily"):
+    if suite == "quick" and name == "workflow_dispatch" and route == "source":
+        base = sha(inputs["base_sha"]) if inputs.get("base_sha") else ""
+        payload["force_full"] = not base
+    elif suite not in ("daily", "full") or (source_event != "workflow_dispatch" and suite != "daily"):
         raise ValueError("Invalid suite")
+    if name == "workflow_dispatch" and inputs.get("base_sha") and suite != "quick":
+        raise ValueError("base_sha is only supported for manual quick checks")
     package = payload.get("package_target", "runtime" if source_event == "workflow_dispatch" else "designer")
     if package not in ("runtime", "designer") or (route == "package" and source_event != "workflow_dispatch"
                                                  and (source_event != "pull_request" or package != "designer")):
@@ -104,7 +109,29 @@ def sdk_identity():
                 source=sha(lock["sourceSha"]))
 
 
+def preflight(product, requested, web):
+    if product:
+        sha(product)
+    if requested and requested != web:
+        raise ValueError("Unexpected resolved Web revision")
+    rows = web_matrix(product, web)["include"]
+    lines = [f"Product {product or 'none'} · Web input {requested or 'default'} · resolved {web or 'legacy'}",
+             "Required jobs: " + ", ".join(row["profile"] for row in rows)]
+    if web:
+        actual = subprocess.check_output(["git", "-C", "web", "rev-parse", "HEAD"], text=True).strip()
+        if actual != sha(web):
+            raise ValueError("Wrong Web checkout")
+        sdk = sdk_identity()
+        lines.append(f"SDK {sdk['tag']} · source {sdk['source']} · SHA256 {sdk['digest']}")
+    return "\n\n".join(lines)
+
+
 def main():
+    if sys.argv[1] == "preflight":
+        summary = preflight(os.environ["PRODUCT"], os.environ["REQUESTED_WEB"], os.environ["WEB"])
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+            print("Web input check only · CI " + os.environ["GITHUB_SHA"], summary, sep="\n\n", file=stream)
+        return
     if sys.argv[1] == "sdk":
         write_outputs(sdk_identity())
         return

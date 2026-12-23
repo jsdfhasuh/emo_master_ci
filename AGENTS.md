@@ -1,5 +1,7 @@
 # 公共 CI
 
+Source 手动交付使用 suite=full、layout=auto。支持新版布局的产品使用七组，旧版和 layout=legacy6 保留六组。开发反馈可手动传 suite=quick 和 base_sha，缺基线走 full。禁止用快速结果、单例复验、计时附件或 Web 输入预检替代正式报告。修改矩阵时同步核对产品脚本声明、固定分组、实际作业和覆盖审计。
+
 本仓保留 `ci-source.yml`、`ci-web.yml`、`ci-package.yml` 三个入口，验证由人手动触发。Source 与验包填写产品 SHA。Web 单填 web_sha 跑 Linux 和 Windows full，追加 product_sha 联验 Windows 软件 Runtime。单填产品提交按配对或完整旧版配方执行。
 独立组使用仅限 main 的 emo-web-source-direct-readonly 环境。Web 和 SDK 标签共用 Web 私仓只读部署 Key，联合组在产品只读环境按仓使用对应 Key。检出不保留凭据，校验锁定摘要后离线同步。禁止上传私有包、未处理的原始输出或整个工作目录。
 

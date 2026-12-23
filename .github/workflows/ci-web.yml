@@ -66,6 +66,23 @@ jobs:
           PRODUCT: ${{ steps.event.outputs.execution }}
           WEB: ${{ steps.event.outputs.web }}
         run: python -I scripts/direct_event.py pair
+      - name: Read only the pinned Web lock before allocating test runners
+        if: steps.pair.outputs.web != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jsdfhasuh/emo_master_web
+          ref: ${{ steps.pair.outputs.web }}
+          path: web
+          sparse-checkout: /web_panel/sdk.lock.json
+          sparse-checkout-cone-mode: false
+          ssh-key: ${{ secrets.EMO_WEB_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Verify resolved Web inputs before full checks
+        env:
+          PRODUCT: ${{ steps.event.outputs.execution }}
+          REQUESTED_WEB: ${{ steps.event.outputs.web }}
+          WEB: ${{ steps.pair.outputs.web }}
+        run: python -I scripts/direct_event.py preflight
   web:
     needs: admit
     runs-on: ${{ matrix.os }}

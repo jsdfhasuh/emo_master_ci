@@ -6,6 +6,39 @@ import subprocess
 import sys
 import tempfile
 
+# Invoked with python -I; only import the adjacent pinned controller.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from source_reports import LAYOUTS, matrix
+
+
+def capabilities(root, mode, manual):
+    if mode not in ("auto", "legacy6"):
+        raise ValueError("Invalid layout override")
+    path = root / "scripts/ci_source_layout.json"
+    if not manual or not path.is_file():
+        return "legacy6", False
+    data = json.loads(path.read_bytes())
+    names = data["layouts"]
+    if (data["version"] != 1 or not isinstance(names, list) or "legacy6" not in names
+            or not set(names) <= LAYOUTS.keys() or type(data["quick"]) is not bool):
+        raise ValueError("Invalid product capabilities")
+    layout = "balanced7" if mode == "auto" and "balanced7" in names else "legacy6"
+    return layout, data["quick"]
+
+
+def quick_scope(root, env, base):
+    output = subprocess.run([sys.executable, "scripts/ci_scope.py", "--quick"], cwd=root,
+                            env=dict(env, BASE=base), check=True, capture_output=True)
+    selection = json.loads(output.stdout)
+    reason, count, mode = selection["reason"], selection["count"], selection["mode"]
+    if (mode not in ("quick", "full", "passive") or type(count) is not int or count < 0
+            or (count > 0) != (mode == "quick")
+            or reason not in ("mapped", "missing-tests", "missing-or-moved", "unmapped-or-shared",
+                              "mixed-pairing", "verify-default-web-pair", "docs-or-no-change",
+                              "unavailable-diff", "invalid-base")):
+        raise ValueError("Invalid product quick selection")
+    return mode, reason, count
+
 
 def main():
     root = Path("product").resolve()
@@ -16,7 +49,15 @@ def main():
     original = os.environ["ORIGINAL"]
     base = os.environ["BASE"]
     ref = os.environ["PRODUCT_REF"]
-    full = os.environ["FORCE_FULL"] == "true" or original == "workflow_dispatch" or not base
+    manual = original == "workflow_dispatch" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    layout, supported = capabilities(root, os.environ.get("LAYOUT") or "auto", manual)
+    suite = os.environ.get("SUITE", "daily")
+    quick = suite == "quick"
+    if quick and not manual:
+        raise ValueError("Quick requires manual Source")
+    full = (os.environ["FORCE_FULL"] == "true" or not base or
+            (original == "workflow_dispatch" and not (quick and supported)))
+    mode, reason, count = "full", "full-or-fallback", 0
     event = {"ref": ref, "before": base} if original == "push" else {"ref": ref, "pull_request": {"base": {"sha": base}}}
     with tempfile.TemporaryDirectory() as td:
         directory = Path(td)
@@ -37,18 +78,27 @@ def main():
             full = os.environ["BASE_READY"] != "success" or subprocess.run(
                 ["git", "fetch", "--no-tags", "--depth=1", reference.as_uri(), base],
                 cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
-        if not full:
+        if quick and not full:
+            mode, reason, count = quick_scope(root, env, base)
+            full = mode == "full"
+        elif not full:
             result = subprocess.run([sys.executable, "scripts/ci_scope.py"], cwd=root, env=env,
                                     check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             selected = json.loads(result.stdout)["run_full"]
             if type(selected) is not bool:
                 raise ValueError("Missing boolean Source scope")
             full = selected
+            mode = "full" if full else "passive"
+            reason = "event-scope"
+    actual = ("quick" if mode == "quick" else "full") if quick else suite
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
         stream.write("run_full=" + str(full).lower() + "\n")
-    why = "Source checks required" if full else "Only passive documentation or separately covered Web changes"
+        stream.write(f"mode={mode}\nsuite={actual}\nlayout={layout}\ncount={count}\n")
+        stream.write("matrix=" + json.dumps(matrix(layout, mode == "quick")) + "\n")
+    why = "no Source tests executed" if mode == "passive" else "diagnostic only" if mode == "quick" else actual
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-        stream.write(f"{target}: {why}. Scope contract passed.\n")
+        stream.write(f"{target}: requested {suite}, base {base or 'none'}, actual {why}, "
+                     f"layout {layout}, reason {reason}, quick files {count}. Scope contract passed.\n")
 
 
 if __name__ == "__main__":
